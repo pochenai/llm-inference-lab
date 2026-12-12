@@ -29,15 +29,10 @@ serde_json = "1"
 metrics = "0.24"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 nvtx-sys = { version = "2", default-features = false }
-nccl = {
-    git = "https://github.com/NVIDIA/nccl.git",
-    rev = "351f33fd087e0c4d0cfb99f1c61dc13da7996c28",
-    package = "nccl",
-    optional = true,
-}
+cudarc = { version = "0.19.10", default-features = false, features = ["cuda-13020", "nccl-02025", "fallback-dynamic-loading"], optional = true }
 
 [features]
-nccl = ["dep:nccl"]
+nccl = ["dep:cudarc"]
 
 [dev-dependencies]
 metrics-util = { version = "0.20", default-features = false, features = [
