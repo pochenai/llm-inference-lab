@@ -37,7 +37,7 @@ First implementations may be narrower than the interfaces:
 
 | Boundary | First implementation | Extension preserved |
 | --- | --- | --- |
-| Execution | Existing single GPU; then TP=2 correctness baseline | Explicit attention TP, EP and PP groups |
+| Execution | Qwen3.5-35B-A3B single GPU; then TP=2 attention correctness baseline | EP over the same TP rank set; PP only when placement requires it |
 | Ingress | One fixed ingress per domain | More domain replicas, remote forwarding |
 | Role | Unified prefill + decode | Prefill-only and Decode-only domains |
 | PD | Same model namespace, dtype, layout and parallel partition shape; whole-state handoff | Supported layout conversion, unequal widths, chunks/overlap |
@@ -57,13 +57,17 @@ SGLang feature parity, and "planned" does not mean implemented by today's engine
 - **Data Parallelism (DP)** — planned between independent execution domains.
   Register multiple domain endpoints with Scheduler/Router; each domain owns its
   requests, state and complete model execution capability.
-- **Tensor Parallelism (TP)** — planned within a domain's PP stage; shard tensor
-  computations across its ranks. First distributed validation uses TP=2.
+- **Tensor Parallelism (TP)** — planned within a domain's PP stage; shard the
+  Qwen3.5 attention computation across its ranks. First distributed validation
+  uses TP=2. Expert MLP matrices are not TP-sharded in the first supported plan.
 - **Attention Tensor Parallelism (Attention TP)** — planned as the attention
   operator's explicit group view. Initially it equals stage TP; a different width
   requires a supported redistribution/replication plan, not implicit internal DP.
-- **Expert Parallelism (EP)** — planned for routed experts in MoE models, composed
-  with expert TP over the same stage ranks. Dense models require EP=1.
+- **Expert Parallelism (EP)** — planned for Qwen3.5 routed experts. EP assigns
+  experts across ranks already present in the stage TP group; it does not add a
+  second set of GPUs. The first supported MoE plan sets EP equal to stage TP, so
+  each expert is local to one rank and expert TP remains 1. Dense models require
+  EP=1. TP and EP CLI options are composable, not mutually exclusive.
 - **Pipeline Parallelism (PP)** — planned layer partitioning and explicit
   stage/microbatch dependencies, with per-stage state ownership.
 - **Data Parallelism Attention (DPA)**, also called **Attention DP** — analyzed
@@ -407,7 +411,10 @@ unrelated later work queued on those streams.
 
 `ParallelConfig` supplies layer/stage partitioning and TP/attention-TP/EP widths
 per stage; omitted attention TP defaults to stage TP. Expert TP is derived from
-stage width and EP, with exact divisibility required. PP degree is the stage count.
+stage width and EP, with exact divisibility required. In the first Qwen3.5 MoE
+implementation, expert TP must be 1, so EP equals the stage TP width. The CLI
+accepts `--tp-size 8 --ep-size 8` together: these describe overlapping groups on
+the same eight ranks, not sixteen GPUs. PP degree is the stage count.
 `Placement` maps the resulting ranks to actual node/device resources; it is not
 inferred by multiplying every operator's width. This keeps future supported
 non-uniform stage layouts expressible without an internal DP scheduler.
@@ -416,8 +423,10 @@ Validation requires:
 
 - PP ranges cover required layers exactly once; PP edges define activation flow.
   For uniform stages, physical GPU count is PP stages times ranks/stage. With
-  no MoE DP, stage width is EP width times expert-TP width. Attention grouping
-  is another view of those ranks, not another GPU-count multiplier.
+  no MoE DP, stage width is EP width times expert-TP width; that factorization
+  describes memberships within the stage and never multiplies stage width by
+  TP again. Attention grouping is another view of those ranks, not another
+  GPU-count multiplier.
 - Attention head/KV/state and expert partitions match model dimensions. Replication
   is explicit: GQA head slices and replicated MLA latents are both representable.
 - With no internal Attention DP, a narrower attention group must have an explicit
@@ -428,6 +437,9 @@ Validation requires:
   Rank failure invalidates affected domain work; partial completion cannot commit it.
 - Collective transport, MoE token dispatch/combine and local expert GEMM are
   separate replaceable mechanisms, with validated data-format compatibility.
+- For the first Qwen3.5 MoE plan, reject expert TP greater than 1 rather than
+  silently sharding an expert matrix; supporting that layout requires a separate
+  feature and checkpoint-level validation.
 
 Physical placement is resolved at startup. Request routing does not allocate GPUs.
 PP microbatch scheduling is not implemented by copying today's single-stream loop:
