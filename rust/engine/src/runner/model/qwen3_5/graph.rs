@@ -5,7 +5,7 @@ use cuda_async::{
     device_operation::{DeviceOp, ExecutionContext},
 };
 use cutile::{
-    cuda_core::{memcpy_htod_async, DType, PinnedHostBuffer},
+    cuda_core::{memcpy_htod_async, DType, Event, IntoResult, PinnedHostBuffer, Stream},
     tensor::Tensor,
 };
 use std::sync::{
@@ -29,6 +29,102 @@ pub(super) struct GraphData<T: DType> {
     /// [position, table offset, conv_0, recurrent_0, ...]. Addresses change per request.
     pub metadata: Tensor<u64>,
     pub cache: GraphCacheStorage<T>,
+    pub shared_moe: Option<Arc<SharedMoeGraph<T>>>,
+}
+
+pub(super) struct SharedMoeLayerGraph {
+    pub graph: Arc<CudaGraph<Result<usize>>>,
+    /// Borrowed from `graph`'s capture; valid while that owner is retained.
+    pub raw_graph: usize,
+    pub fork: Event,
+    pub join: Event,
+}
+
+/// Fixed private buffers used by the shared branches in one captured decode graph.
+pub(super) struct SharedMoeGraph<T: DType> {
+    pub input: Tensor<T>,
+    pub _activation: Tensor<T>,
+    pub output: Tensor<T>,
+    pub gate: Tensor<T>,
+    pub _bias: Tensor<T>,
+    pub stream: Arc<Stream>,
+    pub layers: Vec<SharedMoeLayerGraph>,
+}
+
+/// Adds a retained child graph to the active multi-stream capture at `stream`.
+/// The caller keeps the child graph owner alive through parent capture and replay.
+pub(super) unsafe fn insert_child_graph_node(stream: &Stream, child_graph: usize) -> Result<()> {
+    use cutile::cuda_core::sys;
+
+    let mut status = sys::CUstreamCaptureStatus_enum_CU_STREAM_CAPTURE_STATUS_NONE;
+    let mut id = 0;
+    let mut parent = std::ptr::null_mut();
+    let mut dependencies = std::ptr::null();
+    let mut dependency_count = 0;
+    sys::cuStreamGetCaptureInfo_v3(
+        stream.cu_stream(),
+        &mut status,
+        &mut id,
+        &mut parent,
+        &mut dependencies,
+        std::ptr::null_mut(),
+        &mut dependency_count,
+    )
+    .result()?;
+    ensure!(
+        status == sys::CUstreamCaptureStatus_enum_CU_STREAM_CAPTURE_STATUS_ACTIVE
+            && !parent.is_null()
+            && child_graph != 0,
+        "alternate CUDA stream is not part of the parent graph capture"
+    );
+
+    // CUDA keeps `dependencies` valid until the next operation on this stream.
+    let mut node = std::mem::MaybeUninit::uninit();
+    sys::cuGraphAddChildGraphNode(
+        node.as_mut_ptr(),
+        parent,
+        dependencies,
+        dependency_count,
+        child_graph as sys::CUgraph,
+    )
+    .result()?;
+    let mut node = node.assume_init();
+    sys::cuStreamUpdateCaptureDependencies_v2(
+        stream.cu_stream(),
+        &mut node,
+        std::ptr::null(),
+        1,
+        sys::CUstreamUpdateCaptureDependencies_flags_enum_CU_STREAM_SET_CAPTURE_DEPENDENCIES,
+    )
+    .result()?;
+    Ok(())
+}
+
+pub(super) fn capture_graph_handle(stream: &Stream) -> Result<usize> {
+    use cutile::cuda_core::sys;
+
+    let mut status = sys::CUstreamCaptureStatus_enum_CU_STREAM_CAPTURE_STATUS_NONE;
+    let mut id = 0;
+    let mut graph = std::ptr::null_mut();
+    let mut dependency_count = 0;
+    unsafe {
+        sys::cuStreamGetCaptureInfo_v3(
+            stream.cu_stream(),
+            &mut status,
+            &mut id,
+            &mut graph,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut dependency_count,
+        )
+        .result()?;
+    }
+    ensure!(
+        status == sys::CUstreamCaptureStatus_enum_CU_STREAM_CAPTURE_STATUS_ACTIVE
+            && !graph.is_null(),
+        "CUDA child stream is not capturing"
+    );
+    Ok(graph as usize)
 }
 
 pub(super) struct DecodeGraph<T: DType> {
@@ -176,6 +272,7 @@ mod tests {
                                 layers: vec![],
                                 table: Arc::new(api::zeros::<i32>(&[1, 1]).execute(exec)?),
                             },
+                            shared_moe: None,
                         },
                         api::zeros::<f32>(&[1]).execute(exec)?,
                         api::zeros::<i32>(&[1]).execute(exec)?,
@@ -213,7 +310,9 @@ mod tests {
                 .map_err(|e| ModelError::Execution(e.to_string()))
         })
         .await?;
-        work.output?;
+        work.output
+            .as_ref()
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
         let mut first_done = work.gpu_completion.boxed();
         assert!(poll!(&mut first_done).is_pending());
         let second = graphs.acquire(0, || anyhow::bail!("expected second warmed entry"))?;
@@ -251,6 +350,97 @@ mod tests {
             "second GPU gate expired"
         );
         assert_eq!(graphs.metrics().captures, 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn parent_capture_retains_child_graph_through_gated_replay() -> Result<()> {
+        use cutile::cuda_core::{sys, IntoResult};
+
+        let _gpu = crate::runner::GPU_TEST_LOCK.lock().await;
+        let context = cutile::cuda_core::Context::new(0)?;
+        let policy: Arc<dyn SchedulingPolicy> = Arc::new(SingleStream::new(&context)?);
+        let main = policy.next_stream()?;
+        let alternate = context.new_stream()?;
+        let child_stream = context.new_stream()?;
+        let output = Arc::new(api::zeros::<u32>(&[1]).sync_on(&main)?);
+
+        let mut child = CudaGraph::capture(
+            child_stream,
+            with_context(|exec| {
+                value(unsafe {
+                    (|| -> Result<usize> {
+                        sys::cuMemsetD32Async(
+                            output.device_pointer().cu_deviceptr(),
+                            42,
+                            1,
+                            exec.get_cuda_stream().cu_stream(),
+                        )
+                        .result()?;
+                        capture_graph_handle(exec.get_cuda_stream())
+                    })()
+                })
+            }),
+        )?;
+        let child_raw = child.take_output().expect("captured child output")?;
+        let child = Arc::new(child);
+        let child_weak = Arc::downgrade(&child);
+        let fork = context.new_event_with_flags(None)?;
+        let join = context.new_event_with_flags(None)?;
+        let mut parent = CudaGraph::capture(
+            main.clone(),
+            with_context(|exec| {
+                value(unsafe {
+                    (|| -> Result<()> {
+                        exec.retain(child.clone())?;
+                        fork.record(exec.get_cuda_stream())?;
+                        alternate.wait(&fork)?;
+                        insert_child_graph_node(alternate.as_ref(), child_raw)?;
+                        join.record(alternate.as_ref())?;
+                        exec.get_cuda_stream().wait(&join)?;
+                        Ok(())
+                    })()
+                })
+            }),
+        )?;
+        parent.take_output().expect("captured parent output")?;
+        drop(child);
+        assert!(
+            child_weak.upgrade().is_some(),
+            "parent capture owns its child graph"
+        );
+        let parent = Arc::new(parent);
+
+        // Warm graph upload and completion handling before placing the host gate.
+        parent.launch().sync_on(&main)?;
+        assert_eq!(api::copy_device_to_host_vec(&output).sync_on(&main)?, [42]);
+        let gate = Gate::arm(&main)?;
+        let expired = gate.expired.clone();
+        let graph = parent.clone();
+        let work = SubmittedGpuWorkWithCompletion::submit(&policy, move |exec| {
+            unsafe { graph.launch().execute(exec) }
+                .map_err(|error| ModelError::Execution(error.to_string()))
+        })
+        .await?;
+        work.output
+            .as_ref()
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        let mut completion = work.gpu_completion.clone().boxed();
+        assert!(poll!(&mut completion).is_pending());
+        drop(parent);
+        assert!(
+            child_weak.upgrade().is_some(),
+            "in-flight parent replay retains its child graph"
+        );
+        drop(gate);
+        completion.await?;
+        assert!(!expired.load(Ordering::Acquire), "GPU gate expired");
+        assert_eq!(api::copy_device_to_host_vec(&output).sync_on(&main)?, [42]);
+        drop(work);
+        assert!(
+            child_weak.upgrade().is_none(),
+            "completed parent releases its child graph"
+        );
         Ok(())
     }
 }

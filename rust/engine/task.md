@@ -1,6 +1,22 @@
 # Qwen3.5 BF16 performance iterations
 
+## Current checkpoint — 2026-12-13 (Asia/Shanghai)
+
+The new RTX 6000D host is available. Shared/routed MoE CUDA Graph overlap is
+implemented in this commit. The fresh three-process comparison
+shows Rust decode at7.476ms/token versus SGLang0.5.9 at7.024ms/token (Rust is
+6.4% slower); Rust E2E is84.156ms versus SGLang117.914ms because prefill is much
+faster in this setup. The overlap improves Rust decode2.1% and E2E1.2% against
+the serial Rust graph path. Details and raw runs: `rust/profiling/qwen3_5/moe-parallel-20261212/`.
+
+The user is prioritizing W11 after this overlap iteration. Remaining Qwen3.5
+decode-parity work is deferred; the old “until SGLang parity” checklist below is
+not active while W11 is underway. The 6.4% decode gap remains an explicit result,
+not a parity claim.
+
 ## Machine handoff checkpoint — 2026-11-09 (Asia/Shanghai)
+
+This section records the earlier no-GPU handoff and is historical.
 
 PAUSED at the user's request: the source machine no longer has a GPU. No GPU
 experiment is active. Resume only after the replacement machine is ready.
@@ -42,6 +58,7 @@ No large-batch/long-context/serving-throughput or broad text-quality claim.
 | `06aa36e` | Factory-only immutable weight ownership for captured graphs | `frozen-weights-20261109/` |
 | `a0cd88f` | 32-token blocked GQA with causal/slot/tail masks | `blocked-gqa-20261109/` |
 | `827f7f9` | Vectorizable complete CPU finite scan; preserve all validation | `finite-scan-20261109/` |
+| This commit | Overlap shared/routed MoE branches with child CUDA Graph nodes | `moe-parallel-20261212/` |
 
 GPU changes passed the21-test Qwen3.5 suite (including opt-in tiny/ownership/
 context checks) and real35B BF16 reference/chunking gates. The final CPU-only
@@ -67,21 +84,18 @@ shared layouts changed.
   Explicit stream completion in the operator oracle yields0 errors. No production
   fence was added; keep all old/new/fenced logs and separate Gate lifetime evidence.
 
-### Not completed; resume in this order
+### Status of the 2026-11-09 follow-up checklist
 
-- [ ] Rebuild and establish fresh Rust/SGLang baselines on the NEW hardware.
-- [ ] Integrate shared/routed MoE CUDA Graph branch overlap. Only the small CUDA
-  dependency-insertion prototype is implemented/tested; production inference
-  remains serial. Probe source/log: `moe-parallel-20261109/probe/`.
-- [ ] Preserve module, scratch checkout, session/KV and escaped-output ownership;
-  add Gate-based ordering/lifetime tests before accepting parallel execution.
-- [ ] Re-profile remaining e2e costs and repeat paired measurements/commits until
-  decode matches or beats SGLang. After parity, skip targets below1%e2e.
-- [ ] Run final same-period cross-engine comparison and record exact boundaries.
+- [x] Establish fresh Rust/SGLang baselines on the new RTX 6000D host.
+- [x] Integrate shared/routed MoE CUDA Graph branch overlap.
+- [x] Preserve child graph, module, private-buffer, session/KV and output
+  ownership; add a Gate-based parent/child graph lifetime test.
+- [x] Run a fresh same-period Rust serial/parallel and SGLang graph comparison.
+- [ ] Close the remaining6.4% Rust decode gap. Deferred while W11 is prioritized.
 
-Design notes are proposals, not completed code: `parallel-design.md` and
-`frozen-weights-plan.md` (the latter records the design already implemented in
-`weights.rs`). The validated CUDA13.2 child-node probe uses
+`parallel-design.md` records the implemented child-node approach and remaining
+profiling options. `frozen-weights-plan.md` records the design implemented in
+`weights.rs`. The validated CUDA13.2 child-node probe uses
 `cuStreamGetCaptureInfo_v3`, `cuGraphAddChildGraphNode` and
 `cuStreamUpdateCaptureDependencies_v2`; it does not access SDK private fields.
 
@@ -464,7 +478,7 @@ Commit: `827f7f9`.
 A minimal CUDA13.2 driver reproducer validates adding a child graph to a
 capturing alternate stream, setting dependencies and joining back to main;
 results match. Probe: `rust/profiling/qwen3_5/moe-parallel-20261109/probe/`.
-Full-model overlap remains pending.
+Production integration and Gate lifetime coverage are now in the engine.
 
 First screen a smaller change: BF16 expert MMA output columns32->16, preserving
 K64/M16 and the existing SIMT/f32 tile32. More CTAs may improve this larger GPU;
@@ -475,5 +489,5 @@ Tile16 oracle and real BF16 reference passed (max0.47784/RMS0.08379/ID3636,
 all chunks max0). On156-SM GPU, one-process screen regresses to69.405ms prefill,
 8.331ms/decode,127.722ms/e2e. Rejected before confirmation; production tile32
 restored, no optimization commit. Artifacts: `rust/profiling/qwen3_5/expert-tile16-20261109/`.
-Next: implement private shared/routed CUDA Graph branch overlap using the
-validated child-node dependency insertion; preserve checkout/module ownership.
+The next Qwen3.5 performance task is to close the measured decode gap; it is
+deferred while W11 is prioritized.

@@ -1,0 +1,118 @@
+{
+  "processes": [
+    {
+      "variant": "serial",
+      "repetition": 0,
+      "prefill_ms": 32.08032,
+      "decode_ms": 7.660909428571429,
+      "total_ms": 85.706686,
+      "generated_ids": [
+        9707,
+        9707,
+        9707,
+        9707,
+        9707,
+        9707,
+        9707,
+        9707
+      ]
+    },
+    {
+      "variant": "parallel",
+      "repetition": 0,
+      "prefill_ms": 31.878023999999996,
+      "decode_ms": 7.4758695714285714,
+      "total_ms": 84.23982699999999,
+      "generated_ids": [
+        9707,
+        9707,
+        9707,
+        9707,
+        9707,
+        9707,
+        9707,
+        9707
+      ]
+    },
+    {
+      "variant": "parallel",
+      "repetition": 1,
+      "prefill_ms": 31.759825,
+      "decode_ms": 7.477272857142857,
+      "total_ms": 84.155674,
+      "generated_ids": [
+        9707,
+        9707,
+        9707,
+        9707,
+        9707,
+        9707,
+        9707,
+        9707
+      ]
+    },
+    {
+      "variant": "serial",
+      "repetition": 1,
+      "prefill_ms": 31.747695,
+      "decode_ms": 7.631657857142858,
+      "total_ms": 85.18612,
+      "generated_ids": [
+        9707,
+        9707,
+        9707,
+        9707,
+        9707,
+        9707,
+        9707,
+        9707
+      ]
+    },
+    {
+      "variant": "serial",
+      "repetition": 2,
+      "prefill_ms": 31.700898999999996,
+      "decode_ms": 7.636708428571429,
+      "total_ms": 85.20019699999999,
+      "generated_ids": [
+        9707,
+        9707,
+        9707,
+        9707,
+        9707,
+        9707,
+        9707,
+        9707
+      ]
+    },
+    {
+      "variant": "parallel",
+      "repetition": 2,
+      "prefill_ms": 31.741159999999997,
+      "decode_ms": 7.466816857142857,
+      "total_ms": 84.00729500000001,
+      "generated_ids": [
+        9707,
+        9707,
+        9707,
+        9707,
+        9707,
+        9707,
+        9707,
+        9707
+      ]
+    }
+  ],
+  "median": {
+    "serial": {
+      "prefill_ms": 31.747695,
+      "decode_ms": 7.636708428571429,
+      "total_ms": 85.20019699999999
+    },
+    "parallel": {
+      "prefill_ms": 31.759825,
+      "decode_ms": 7.4758695714285714,
+      "total_ms": 84.155674
+    }
+  }
+}

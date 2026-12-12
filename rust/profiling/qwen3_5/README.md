@@ -1,14 +1,15 @@
 # Qwen3.5 BF16 benchmark evidence
 
 Start with the [machine handoff and iteration log](../../engine/task.md).
-Work is paused because the source machine has no GPU. Production code is
-committed through `827f7f9`; expert tile16 was rejected and reverted. MoE branch
-parallelism has only a passing CUDA dependency prototype, not inference support.
+The shared/routed MoE CUDA Graph overlap is now implemented and committed. The
+current user priority is W11; remaining Qwen3.5 decode-parity work is deferred.
+The overlap result and new-machine comparison are in
+[`moe-parallel-20261212/RESULTS.md`](moe-parallel-20261212/RESULTS.md).
 
-Latest native B1/32-input/8-output Rust graph snapshot: prefill32.499ms,
-decode7.705ms/token, E2E86.433ms. Earlier SGLang graph:69.120/7.049/119.244ms.
-Decode parity is outstanding; final same-period cross-engine confirmation is
-pending. Per-iteration tables are paired comparisons, not cross-round subtraction.
+Latest matched Rust parallel CUDA Graph result is prefill31.760ms,
+decode7.476ms/token and E2E84.156ms. Fresh SGLang graph measured
+68.717/7.024/117.914ms. Rust E2E is faster, but decode remains about6.4% slower.
+Per-iteration tables are paired comparisons; benchmark boundaries remain explicit.
 
 ## Evidence map
 
@@ -29,6 +30,7 @@ pending. Per-iteration tables are paired comparisons, not cross-round subtractio
 | `finite-scan-20261109/` | Latest accepted complete CPU finite scan |
 | `expert-tile16-20261109/` | Rejected tile16 performance screen |
 | `moe-parallel-20261109/probe/` | Passing child-node/dependency insertion prototype |
+| `moe-parallel-20261212/` | Production shared/routed graph overlap, Gate lifetime check and fresh paired benchmarks |
 | `validation-references/` | Small reference logits and SHA256 manifest |
 | `reference-notes/` | Copied Qwen2 Tensor Core precedent used during this work |
 

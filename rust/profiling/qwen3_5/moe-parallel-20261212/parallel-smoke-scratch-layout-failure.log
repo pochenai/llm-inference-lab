@@ -1,0 +1,2 @@
+{"batch_size":1,"cpu_affinity":"Cpus_allowed_list:\t0-223","cuda_graph":true,"dtype":"bf16","event":"loaded","gpu_feedback":false,"input_tokens":32,"logits_validation":true,"output_tokens":8,"weight_bytes":69321574912}
+Error: model execution failed: scratch layout changed

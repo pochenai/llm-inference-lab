@@ -1,7 +1,9 @@
-# Deferred engineering notes: graph-only shared/routed overlap
+# Qwen3.5 shared/routed graph overlap design notes
 
-Do not implement before finishing the larger measured improvements/re-profiling.
-No code exists yet. This is a possible safe route if parallel work remains useful.
+The production implementation is in `rust/engine/src/runner/model/qwen3_5/` and
+was measured on 2026-12-13. See `moe-parallel-20261212/RESULTS.md` for the
+implementation behavior, Gate test and fresh Rust/SGLang comparison. These notes
+retain the earlier design exploration and follow-up candidates.
 
 cuda-async 0.5 has no public capture-context constructor for another stream;
 Scope records only on its own stream. Do not transmute private fields or skip
@@ -10,7 +12,7 @@ would retain write accesses and conflict with later readers. async_on releases
 owners immediately, including modules; relying on the global JIT cache is unsound
 because a quiesced cache eviction may legally precede a later graph replay.
 
-Possible existing-API design:
+An earlier snapshot-based option was considered but not used:
 
 1. During private full-model warmup, collect snapshots of each layer's shared
    branch buffers (normalized input, activation, shared output, scalar gate and
@@ -48,7 +50,7 @@ next layer, fuse x=residual+merged with next input norm, drop guard before bank
 reuse; fuse mixer residual add with post-norm too. Last layer still adds before
 head. Existing CPU finite-scan fold prototype is in /tmp/qwen35-finite.rs.
 
-## Better route found in official CUDA 13.2 documentation
+## Implemented route using public CUDA 13.2 APIs
 
 https://docs.nvidia.com/cuda/archive/13.2.0/cuda-runtime-api/group__CUDART__STREAM.html
 (cudaStreamGetCaptureInfo and cudaStreamUpdateCaptureDependencies)
@@ -61,23 +63,16 @@ until another stream operation or capture termination, and handles can be copied
 Capture dependency flags 0 means ADD, not SET; use the named SET constant.
 
 Prefer this over capturing GraphLaunch (which may be unsupported):
-- During each SDK CudaGraph child capture, query/save its raw CUgraph handle via
-  cuStreamGetCaptureInfo. Keep the SDK child graph Arc alive; do not destroy the
-  borrowed raw handle. Its capture context owns all module/resource descriptors.
-- Use ONE precreated alternate stream per DecodeGraph, retained through parent
-  capture/graph lifetime. alt.join(main) forks after post-norm. Query alt's current
-  capture graph and copy its dependency handles. Add a child graph node using the
-  borrowed child root, then SET alt's capture dependencies to that new child node.
-- Record routed work on main, main.join(alt), then merge. Always attempt joins on
-  errors and let SDK capture RAII end/reset capture before releasing stream owners.
-- Parent capture context retains the child-graph collection, guaranteeing modules
-  and snapshots survive parent execution/cache/model drops. No ordinary alt
-  ExecutionContext or unsafe async_on is needed. Private shared snapshots are
-  exclusively owned by this DecodeGraph; child replay access registration is
-  unnecessary only under that explicit ownership/order proof. Never expose those
-  intermediate aliases or let cache checkout protection be bypassed.
-- This needs a minimal on-host reproducer and Gate lifetime/order test before
-  inference integration. APIs are public CUDA APIs, not SDK private-field access.
+- Each layer's shared child graph uses fixed private input/activation/output/gate
+  buffers. The main capture copies normalized input into the fixed input buffer,
+  forks the alternate stream, inserts the child graph node, and launches routed
+  kernels on main. A retained join event orders merge and the next layer.
+- `cuStreamGetCaptureInfo_v3` supplies the borrowed raw child graph handle;
+  `cuGraphAddChildGraphNode` and `cuStreamUpdateCaptureDependencies_v2` insert it
+  into the parent. The SDK child graph Arc remains owned for the parent's lifetime.
+- Parent capture retains the child graph collection and stream/buffer owners. A
+  Gate test proves a pending parent replay keeps its child graph alive and releases
+  it after completion. The full tiny-model graph/eager logits test also passes.
 
 ## Other measured-cost followups
 

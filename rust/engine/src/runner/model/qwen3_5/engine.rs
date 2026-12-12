@@ -55,7 +55,7 @@ use cuda_async::{device_operation::*, scheduling_policies::SchedulingPolicy};
 use cutile::{
     api,
     core::{bf16, ElementType},
-    cuda_core::DeviceCopy,
+    cuda_core::{memcpy_dtod_async, DeviceCopy},
     tensor::{PartitionMut, Tensor},
     tile_kernel::TileKernel,
     DType,
@@ -67,7 +67,7 @@ use super::{
     constants::*,
     graph::{
         ComputeOutput, CudaGraphMetrics, DecodeGraph, DecodeGraphs, Execution, GraphCacheStorage,
-        GraphData,
+        GraphData, SharedMoeGraph, SharedMoeLayerGraph,
     },
     kernels,
     state::{retained_pointer, AttentionView, Qwen3_5Context, Qwen3_5ExecutionView},
@@ -120,6 +120,13 @@ struct Layer<T: DType> {
     shared_up: Weight<T>,
     shared_down: Weight<T>,
     shared_router: Weight<T>,
+}
+struct SharedMoeBuffers<T: DType> {
+    input: Tensor<T>,
+    activation: Tensor<T>,
+    output: Tensor<T>,
+    gate: Tensor<T>,
+    bias: Tensor<T>,
 }
 /// Typed text backbone; T selects floating-point weight/activation/state storage.
 /// Norm metadata, reductions, recurrence and diagnostic logits remain FP32.
@@ -424,6 +431,67 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
             .await
     }
 
+    fn capture_shared_moe_graph(&self) -> Result<Option<Arc<SharedMoeGraph<T>>>> {
+        if T::DTYPE != bf16::DTYPE || self.layers.is_empty() {
+            return Ok(None);
+        }
+        let context = self.embedding.context().clone();
+        let capture_stream = context.new_stream()?;
+        let parallel_stream = context.new_stream()?;
+        let c = &self.config.text_config;
+        let mut buffers = with_context(|exec| {
+            value(unsafe {
+                (|| -> Result<_> {
+                    Ok(SharedMoeBuffers {
+                        input: api::zeros::<T>(&[1, c.hidden_size]).execute(exec)?,
+                        activation: api::zeros::<T>(&[1, c.shared_expert_intermediate_size])
+                            .execute(exec)?,
+                        output: api::zeros::<T>(&[1, c.hidden_size]).execute(exec)?,
+                        gate: api::zeros::<T>(&[1, 1]).execute(exec)?,
+                        bias: api::zeros::<T>(&[1]).execute(exec)?,
+                    })
+                })()
+            })
+        })
+        .sync_on(&capture_stream)??;
+
+        // The full-model warmup has already JIT-compiled these fixed-shape kernels.
+        with_context(|exec| value(unsafe { shared_moe_into(&mut buffers, &self.layers[0], exec) }))
+            .sync_on(&capture_stream)??;
+
+        let mut layers = Vec::with_capacity(self.layers.len());
+        for layer in &self.layers {
+            let mut child = cuda_async::cuda_graph::CudaGraph::capture(
+                capture_stream.clone(),
+                with_context(|exec| {
+                    value(unsafe {
+                        (|| -> Result<_> {
+                            shared_moe_into(&mut buffers, layer, exec)?;
+                            super::graph::capture_graph_handle(exec.get_cuda_stream())
+                        })()
+                    })
+                }),
+            )?;
+            let raw_graph = child.take_output().expect("captured child output")?;
+            layers.push(SharedMoeLayerGraph {
+                graph: Arc::new(child),
+                raw_graph,
+                fork: context.new_event_with_flags(None)?,
+                join: context.new_event_with_flags(None)?,
+            });
+        }
+
+        Ok(Some(Arc::new(SharedMoeGraph {
+            input: buffers.input,
+            _activation: buffers.activation,
+            output: buffers.output,
+            gate: buffers.gate,
+            _bias: buffers.bias,
+            stream: parallel_stream,
+            layers,
+        })))
+    }
+
     pub(super) fn prepare_decode_graph(
         &self,
         input: &ModelInput<'_, Qwen3_5StatePool<T>>,
@@ -463,7 +531,7 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                 "graph KV geometry or CUDA context mismatch"
             );
             let stream = self.embedding.context().new_stream()?;
-            let (data, warm, mut scratch, _conv, _recurrent) = with_context(|exec| {
+            let (mut data, warm, mut scratch, _conv, _recurrent) = with_context(|exec| {
                 value((|| -> Result<_> {
                     // SAFETY: private warmup state never aliases a live request's mutable storage.
                     unsafe {
@@ -519,12 +587,14 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                                     .collect(),
                                 table: Arc::new(api::zeros::<i32>(&table_shape).execute(exec)?),
                             },
+                            shared_moe: None,
                         };
                         let data = GraphData {
                             ids: api::zeros::<u32>(&[1]).execute(exec)?,
                             metadata: api::zeros::<u64>(&[2 + self.layers.len() * 2])
                                 .execute(exec)?,
                             cache,
+                            shared_moe: None,
                         };
                         Ok((
                             data,
@@ -543,6 +613,7 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                 })
             })
             .sync_on(&stream)??;
+            data.shared_moe = self.capture_shared_moe_graph()?;
             // Keep the warmed checkout exclusive through capture, including concurrent forwards.
             let mut graph = cuda_async::cuda_graph::CudaGraph::capture(
                 stream.clone(),
@@ -618,6 +689,9 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
             Execution::Eager(view) => (Some(view), None),
             Execution::Graph(data) => (None, Some(data)),
         };
+        if let Some(shared_moe) = graph.and_then(|data| data.shared_moe.as_ref()) {
+            exec.retain(shared_moe.clone())?;
+        }
         let c = &self.config.text_config;
         let start_pos = eager.as_ref().map_or(0, |view| view.start_pos());
         let rows = ids.shape()[0] as usize;
@@ -926,87 +1000,159 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                 c.rms_norm_eps,
                 exec,
             )?;
-            let logits = {
-                let _range = ScopedRange::new(c"qwen3_5.moe.router");
-                linear(scratch, &*n, layer.router.clone(), exec)?
+            let shared_graph = graph.and_then(|data| data.shared_moe.as_ref());
+            let shared_layer = shared_graph.and_then(|plan| plan.layers.get(index));
+            ensure!(
+                shared_graph.is_none() || shared_layer.is_some(),
+                "shared MoE graph is missing a layer"
+            );
+            let mut shared_started = false;
+            let start_shared = if let (Some(plan), Some(branch)) = (shared_graph, shared_layer) {
+                (|| -> Result<()> {
+                    exec.retain(branch.graph.clone())?;
+                    unsafe {
+                        memcpy_dtod_async::<T>(
+                            plan.input.device_pointer().cu_deviceptr(),
+                            n.device_pointer().cu_deviceptr(),
+                            n.size(),
+                            exec.get_cuda_stream(),
+                        )?;
+                    }
+                    branch.fork.record(exec.get_cuda_stream())?;
+                    plan.stream.wait(&branch.fork)?;
+                    shared_started = true;
+                    unsafe {
+                        super::graph::insert_child_graph_node(
+                            plan.stream.as_ref(),
+                            branch.raw_graph,
+                        )?;
+                    }
+                    Ok(())
+                })()
+            } else {
+                Ok(())
             };
             let top = c.num_experts_per_tok;
             let i = c.moe_intermediate_size;
-            let mut selected = scratch.integer(&[rows, top], exec)?;
-            let mut scores = scratch.activation(&[rows, top], exec)?;
-
-            {
-                let _range = ScopedRange::new(c"qwen3_5.moe.route");
-                kernels::route(
-                    (&mut selected).partition([1, top]),
-                    (&mut scores).partition([1, top]),
-                    &*logits,
-                )
-                .generics(vec![
-                    T::DTYPE.to_string(),
-                    c.num_experts.to_string(),
-                    top.to_string(),
-                ])
-                .grid((rows as u32, 1, 1))
-                .execute(exec)?;
-            }
-            let mut gu = scratch.activation(&[rows * top, 2 * i], exec)?;
-
-            {
-                let _range = ScopedRange::new(c"qwen3_5.moe.expert.gate_up");
-                expert_project(&mut gu, &n, layer.gate_up.clone(), &selected, top, exec)?;
-            }
-            let mut activated = scratch.activation(&[rows * top, i], exec)?;
-
-            {
-                let _range = ScopedRange::new(c"qwen3_5.moe.expert.swiglu");
-                kernels::expert_swiglu((&mut activated).partition([1, POINTWISE_COLUMNS]), &*gu)
-                    .generics(vec![T::DTYPE.to_string(), i.to_string()])
-                    .execute(exec)?;
-            }
-            let mut routed = scratch.activation(&[rows * top, h], exec)?;
-
-            {
-                let _range = ScopedRange::new(c"qwen3_5.moe.expert.down");
-                expert_project(
-                    &mut routed,
-                    &activated,
-                    layer.down.clone(),
-                    &selected,
-                    1,
-                    exec,
-                )?;
-            }
-            let (shared_out, shared_gate) = {
-                let _range = ScopedRange::new(c"qwen3_5.moe.shared");
-                let mut shared_act =
-                    scratch.activation(&[rows, c.shared_expert_intermediate_size], exec)?;
-                if T::DTYPE == bf16::DTYPE {
-                    let _range = ScopedRange::new(c"qwen3_5.moe.shared.gate_up_swiglu");
-                    kernels::shared_gate_up_vector(
-                        (&mut shared_act).partition([1, 4]),
-                        &*n,
-                        layer.shared_gate.clone(),
-                        layer.shared_up.clone(),
-                    )
-                    .generics(vec![T::DTYPE.to_string(), h.to_string()])
-                    .execute(exec)?;
-                } else {
-                    let gate = linear(scratch, &n, layer.shared_gate.clone(), exec)?;
-                    let up = linear(scratch, &n, layer.shared_up.clone(), exec)?;
-                    let _range = ScopedRange::new(c"qwen3_5.moe.shared.swiglu");
-                    shared::swiglu(
-                        (&mut shared_act).partition([1, SHARED_POINTWISE_COLUMNS]),
-                        &*gate,
-                        &*up,
-                    )
-                    .generics(vec![T::DTYPE.to_string()])
-                    .execute(exec)?;
-                }
-                let shared_out = linear(scratch, &*shared_act, layer.shared_down.clone(), exec)?;
-                let shared_gate = linear(scratch, &*n, layer.shared_router.clone(), exec)?;
-                (shared_out, shared_gate)
+            let routed_result = if start_shared.is_ok() {
+                (|| -> Result<_> {
+                    let logits = {
+                        let _range = ScopedRange::new(c"qwen3_5.moe.router");
+                        linear(scratch, &*n, layer.router.clone(), exec)?
+                    };
+                    let mut selected = scratch.integer(&[rows, top], exec)?;
+                    let mut scores = scratch.activation(&[rows, top], exec)?;
+                    {
+                        let _range = ScopedRange::new(c"qwen3_5.moe.route");
+                        kernels::route(
+                            (&mut selected).partition([1, top]),
+                            (&mut scores).partition([1, top]),
+                            &*logits,
+                        )
+                        .generics(vec![
+                            T::DTYPE.to_string(),
+                            c.num_experts.to_string(),
+                            top.to_string(),
+                        ])
+                        .grid((rows as u32, 1, 1))
+                        .execute(exec)?;
+                    }
+                    let mut gu = scratch.activation(&[rows * top, 2 * i], exec)?;
+                    {
+                        let _range = ScopedRange::new(c"qwen3_5.moe.expert.gate_up");
+                        expert_project(&mut gu, &n, layer.gate_up.clone(), &selected, top, exec)?;
+                    }
+                    let mut activated = scratch.activation(&[rows * top, i], exec)?;
+                    {
+                        let _range = ScopedRange::new(c"qwen3_5.moe.expert.swiglu");
+                        kernels::expert_swiglu(
+                            (&mut activated).partition([1, POINTWISE_COLUMNS]),
+                            &*gu,
+                        )
+                        .generics(vec![T::DTYPE.to_string(), i.to_string()])
+                        .execute(exec)?;
+                    }
+                    let mut routed = scratch.activation(&[rows * top, h], exec)?;
+                    {
+                        let _range = ScopedRange::new(c"qwen3_5.moe.expert.down");
+                        expert_project(
+                            &mut routed,
+                            &activated,
+                            layer.down.clone(),
+                            &selected,
+                            1,
+                            exec,
+                        )?;
+                    }
+                    Ok((routed, scores))
+                })()
+            } else {
+                Err(anyhow::anyhow!(
+                    "routed branch skipped after shared fork failure"
+                ))
             };
+            let join_shared = if shared_started {
+                let branch = shared_layer.unwrap();
+                let recorded = branch.join.record(shared_graph.unwrap().stream.as_ref());
+                let waited = exec.get_cuda_stream().wait(&branch.join);
+                recorded
+                    .and(waited)
+                    .map_err(|error| anyhow::anyhow!(error.to_string()))
+            } else {
+                Ok(())
+            };
+            start_shared?;
+            let (routed, scores) = routed_result?;
+            join_shared?;
+            let shared_scratch = if shared_layer.is_none() {
+                Some((|| -> Result<_> {
+                    let _range = ScopedRange::new(c"qwen3_5.moe.shared");
+                    let mut shared_act =
+                        scratch.activation(&[rows, c.shared_expert_intermediate_size], exec)?;
+                    if T::DTYPE == bf16::DTYPE {
+                        let _range = ScopedRange::new(c"qwen3_5.moe.shared.gate_up_swiglu");
+                        kernels::shared_gate_up_vector(
+                            (&mut shared_act).partition([1, 4]),
+                            &*n,
+                            layer.shared_gate.clone(),
+                            layer.shared_up.clone(),
+                        )
+                        .generics(vec![T::DTYPE.to_string(), h.to_string()])
+                        .execute(exec)?;
+                    } else {
+                        let gate = linear(scratch, &n, layer.shared_gate.clone(), exec)?;
+                        let up = linear(scratch, &n, layer.shared_up.clone(), exec)?;
+                        let _range = ScopedRange::new(c"qwen3_5.moe.shared.swiglu");
+                        shared::swiglu(
+                            (&mut shared_act).partition([1, SHARED_POINTWISE_COLUMNS]),
+                            &*gate,
+                            &*up,
+                        )
+                        .generics(vec![T::DTYPE.to_string()])
+                        .execute(exec)?;
+                    }
+                    let shared_out =
+                        linear(scratch, &*shared_act, layer.shared_down.clone(), exec)?;
+                    let shared_gate = linear(scratch, &*n, layer.shared_router.clone(), exec)?;
+                    Ok((shared_out, shared_gate))
+                })()?)
+            } else {
+                // Preserve the warmed workspace slot order while the child graph owns these buffers.
+                drop(scratch.activation(&[rows, c.shared_expert_intermediate_size], exec)?);
+                drop(scratch.activation(&[rows, h], exec)?);
+                drop(scratch.activation(&[1], exec)?);
+                drop(scratch.activation(&[rows, 1], exec)?);
+                drop(scratch.activation(&[1], exec)?);
+                None
+            };
+            let shared_out: &Tensor<T> = shared_layer.map_or_else(
+                || &*shared_scratch.as_ref().unwrap().0,
+                |_| &shared_graph.unwrap().output,
+            );
+            let shared_gate: &Tensor<T> = shared_layer.map_or_else(
+                || &*shared_scratch.as_ref().unwrap().1,
+                |_| &shared_graph.unwrap().gate,
+            );
             let mut merged = scratch.activation(&[rows, h], exec)?;
 
             {
@@ -1015,8 +1161,8 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                     (&mut merged).partition([1, POINTWISE_COLUMNS]),
                     &*routed,
                     &*scores,
-                    &*shared_out,
-                    &*shared_gate,
+                    shared_out,
+                    shared_gate,
                 )
                 .generics(vec![T::DTYPE.to_string(), top.to_string()])
                 .execute(exec)?;
@@ -1108,6 +1254,43 @@ unsafe fn expert_project<T: DType>(
             input_repeat as i32,
         )
         .generics(generics)
+        .execute(exec)?;
+    }
+    Ok(())
+}
+
+unsafe fn shared_moe_into<T: DType>(
+    buffers: &mut SharedMoeBuffers<T>,
+    layer: &Layer<T>,
+    exec: &ExecutionContext,
+) -> Result<()> {
+    let hidden = buffers.input.shape()[1].to_string();
+    {
+        let _range = ScopedRange::new(c"qwen3_5.moe.shared.gate_up_swiglu");
+        kernels::shared_gate_up_vector(
+            (&mut buffers.activation).partition([1, 4]),
+            &buffers.input,
+            layer.shared_gate.clone(),
+            layer.shared_up.clone(),
+        )
+        .generics(vec![T::DTYPE.to_string(), hidden.clone()])
+        .execute(exec)?;
+    }
+    project_mma(
+        &mut buffers.output,
+        &buffers.activation,
+        layer.shared_down.clone(),
+        &buffers.bias,
+        exec,
+    )?;
+    {
+        let _range = ScopedRange::new(c"qwen3_5.linear.vector");
+        kernels::linear_vector(
+            (&mut buffers.gate).partition([1, 4]),
+            &buffers.input,
+            layer.shared_router.clone(),
+        )
+        .generics(vec![T::DTYPE.to_string(), T::DTYPE.to_string(), hidden])
         .execute(exec)?;
     }
     Ok(())

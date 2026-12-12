@@ -1,0 +1,86 @@
+[Gloo] Rank 0 is connected to 0 peer ranks. Expected number of connected peer ranks is : 0
+[Gloo] Rank 0 is connected to 0 peer ranks. Expected number of connected peer ranks is : 0
+[Gloo] Rank 0 is connected to 0 peer ranks. Expected number of connected peer ranks is : 0
+max_total_num_tokens=128
+Warmup ...
+Prefill. latency: 0.26488 s, throughput:    120.81 token/s
+Decode 0. Batch size: 1, latency: 0.05712 s, throughput:     17.51 token/s
+Decode 1. Batch size: 1, latency: 0.00725 s, throughput:    137.87 token/s
+Decode 2. Batch size: 1, latency: 0.00707 s, throughput:    141.35 token/s
+Decode 3. Batch size: 1, latency: 0.00706 s, throughput:    141.73 token/s
+Decode 4. Batch size: 1, latency: 0.00706 s, throughput:    141.66 token/s
+Decode.  median latency: 0.00706 s, median throughput:    141.57 token/s
+Total. latency:  0.364 s, throughput:    109.74 token/s
+Prefill. latency: 0.06872 s, throughput:    465.65 token/s
+Decode 0. Batch size: 1, latency: 0.00710 s, throughput:    140.81 token/s
+Decode 1. Batch size: 1, latency: 0.00705 s, throughput:    141.89 token/s
+Decode 2. Batch size: 1, latency: 0.00701 s, throughput:    142.74 token/s
+Decode 3. Batch size: 1, latency: 0.00702 s, throughput:    142.41 token/s
+Decode 4. Batch size: 1, latency: 0.00705 s, throughput:    141.75 token/s
+Decode.  median latency: 0.00703 s, median throughput:    142.17 token/s
+Total. latency:  0.118 s, throughput:    339.03 token/s
+Prefill. latency: 0.06876 s, throughput:    465.41 token/s
+Decode 0. Batch size: 1, latency: 0.00708 s, throughput:    141.16 token/s
+Decode 1. Batch size: 1, latency: 0.00706 s, throughput:    141.68 token/s
+Decode 2. Batch size: 1, latency: 0.00703 s, throughput:    142.22 token/s
+Decode 3. Batch size: 1, latency: 0.00704 s, throughput:    142.11 token/s
+Decode 4. Batch size: 1, latency: 0.00703 s, throughput:    142.20 token/s
+Decode.  median latency: 0.00704 s, median throughput:    142.11 token/s
+Total. latency:  0.118 s, throughput:    338.87 token/s
+Prefill. latency: 0.06815 s, throughput:    469.56 token/s
+Decode 0. Batch size: 1, latency: 0.00712 s, throughput:    140.49 token/s
+Decode 1. Batch size: 1, latency: 0.00704 s, throughput:    142.01 token/s
+Decode 2. Batch size: 1, latency: 0.00704 s, throughput:    142.11 token/s
+Decode 3. Batch size: 1, latency: 0.00703 s, throughput:    142.25 token/s
+Decode 4. Batch size: 1, latency: 0.00702 s, throughput:    142.44 token/s
+Decode.  median latency: 0.00704 s, median throughput:    142.11 token/s
+Total. latency:  0.118 s, throughput:    340.42 token/s
+Prefill. latency: 0.06910 s, throughput:    463.11 token/s
+Decode 0. Batch size: 1, latency: 0.00713 s, throughput:    140.33 token/s
+Decode 1. Batch size: 1, latency: 0.00705 s, throughput:    141.78 token/s
+Decode 2. Batch size: 1, latency: 0.00702 s, throughput:    142.36 token/s
+Decode 3. Batch size: 1, latency: 0.00703 s, throughput:    142.24 token/s
+Decode 4. Batch size: 1, latency: 0.00702 s, throughput:    142.44 token/s
+Decode.  median latency: 0.00704 s, median throughput:    142.06 token/s
+Total. latency:  0.118 s, throughput:    337.74 token/s
+Benchmark ...
+Prefill. latency: 0.06873 s, throughput:    465.58 token/s
+Decode 0. Batch size: 1, latency: 0.00710 s, throughput:    140.93 token/s
+Decode 1. Batch size: 1, latency: 0.00705 s, throughput:    141.87 token/s
+Decode 2. Batch size: 1, latency: 0.00702 s, throughput:    142.53 token/s
+Decode 3. Batch size: 1, latency: 0.00701 s, throughput:    142.71 token/s
+Decode 4. Batch size: 1, latency: 0.00701 s, throughput:    142.70 token/s
+Decode.  median latency: 0.00702 s, median throughput:    142.53 token/s
+Total. latency:  0.118 s, throughput:    339.25 token/s
+Prefill. latency: 0.06878 s, throughput:    465.23 token/s
+Decode 0. Batch size: 1, latency: 0.00709 s, throughput:    141.08 token/s
+Decode 1. Batch size: 1, latency: 0.00707 s, throughput:    141.35 token/s
+Decode 2. Batch size: 1, latency: 0.00701 s, throughput:    142.60 token/s
+Decode 3. Batch size: 1, latency: 0.00703 s, throughput:    142.28 token/s
+Decode 4. Batch size: 1, latency: 0.00701 s, throughput:    142.69 token/s
+Decode.  median latency: 0.00702 s, median throughput:    142.52 token/s
+Total. latency:  0.118 s, throughput:    338.93 token/s
+Prefill. latency: 0.06917 s, throughput:    462.65 token/s
+Decode 0. Batch size: 1, latency: 0.00711 s, throughput:    140.69 token/s
+Decode 1. Batch size: 1, latency: 0.00706 s, throughput:    141.72 token/s
+Decode 2. Batch size: 1, latency: 0.00703 s, throughput:    142.22 token/s
+Decode 3. Batch size: 1, latency: 0.00704 s, throughput:    142.14 token/s
+Decode 4. Batch size: 1, latency: 0.00705 s, throughput:    141.84 token/s
+Decode.  median latency: 0.00704 s, median throughput:    142.14 token/s
+Total. latency:  0.118 s, throughput:    337.56 token/s
+Prefill. latency: 0.06861 s, throughput:    466.39 token/s
+Decode 0. Batch size: 1, latency: 0.00712 s, throughput:    140.46 token/s
+Decode 1. Batch size: 1, latency: 0.00724 s, throughput:    138.08 token/s
+Decode 2. Batch size: 1, latency: 0.00705 s, throughput:    141.91 token/s
+Decode 3. Batch size: 1, latency: 0.00704 s, throughput:    142.03 token/s
+Decode 4. Batch size: 1, latency: 0.00700 s, throughput:    142.77 token/s
+Decode.  median latency: 0.00705 s, median throughput:    141.91 token/s
+Total. latency:  0.118 s, throughput:    338.50 token/s
+Prefill. latency: 0.06939 s, throughput:    461.16 token/s
+Decode 0. Batch size: 1, latency: 0.00710 s, throughput:    140.87 token/s
+Decode 1. Batch size: 1, latency: 0.00706 s, throughput:    141.61 token/s
+Decode 2. Batch size: 1, latency: 0.00704 s, throughput:    142.06 token/s
+Decode 3. Batch size: 1, latency: 0.00703 s, throughput:    142.31 token/s
+Decode 4. Batch size: 1, latency: 0.00701 s, throughput:    142.70 token/s
+Decode.  median latency: 0.00704 s, median throughput:    142.06 token/s
+Total. latency:  0.119 s, throughput:    337.03 token/s
