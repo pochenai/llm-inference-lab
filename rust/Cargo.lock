@@ -110,6 +110,26 @@ checksum = "9e1b586273c5702936fe7b7d6896644d8be71e6314cfe09d3167c95f712589e8"
 
 [[package]]
 name = "bindgen"
+version = "0.71.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5f58bf3d7db68cfbac37cfc485a8d711e87e064c3d0fe0435b92f7a407f9d6b3"
+dependencies = [
+ "bitflags",
+ "cexpr",
+ "clang-sys",
+ "itertools 0.12.1",
+ "log",
+ "prettyplease",
+ "proc-macro2",
+ "quote",
+ "regex",
+ "rustc-hash",
+ "shlex 1.3.0",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "bindgen"
 version = "0.72.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "993776b509cfb49c750f11b8f07a46fa23e0a1386ffc01fb1e7d343efc387895"
@@ -372,7 +392,7 @@ version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a12e76bac448d91e06d9fb00e5f8436f1b1d8f4bf4e30ab726653f730e09798"
 dependencies = [
- "bindgen",
+ "bindgen 0.72.1",
  "libloading",
  "prettyplease",
  "proc-macro2",
@@ -620,6 +640,7 @@ dependencies = [
  "memmap2",
  "metrics",
  "metrics-util",
+ "nccl",
  "nvtx-sys",
  "rand",
  "safetensors",
@@ -1083,6 +1104,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "nccl"
+version = "0.1.0"
+source = "git+https://github.com/NVIDIA/nccl.git?rev=351f33fd087e0c4d0cfb99f1c61dc13da7996c28#351f33fd087e0c4d0cfb99f1c61dc13da7996c28"
+dependencies = [
+ "nccl-sys",
+]
+
+[[package]]
+name = "nccl-sys"
+version = "0.1.0"
+source = "git+https://github.com/NVIDIA/nccl.git?rev=351f33fd087e0c4d0cfb99f1c61dc13da7996c28#351f33fd087e0c4d0cfb99f1c61dc13da7996c28"
+dependencies = [
+ "bindgen 0.71.1",
+]
+
+[[package]]
 name = "nom"
 version = "7.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1107,7 +1144,7 @@ version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d9d27db0c4b06b35ff598e53093f6c050df4b10dbda5f397f5ee39fbc5890498"
 dependencies = [
- "bindgen",
+ "bindgen 0.72.1",
  "cc",
  "widestring",
 ]
