@@ -1289,3 +1289,31 @@ Validation on the single RTX 6000D (2026-12-13):
 - Native NCCL tests covered one-rank FP32/BF16 reductions and gated communicator
   lifetime. Two-GPU communication and multi-node execution remain unvalidated;
   multi-node bootstrap and distributed Runner integration are not implemented.
+
+Experimental native NCCL multi-rank validation on one GPU is available separately
+from `--simulate`. NCCL >=2.30 exposes `NCCL_MULTI_RANK_GPU_ENABLE`; it requires
+separate processes for ranks sharing a device. The existing threaded simulator
+continues to use host reductions. The test below launches two subprocesses,
+limits each rank to two NCCL CTAs, disables NVLS, and checks FP32/BF16 all-reduce
+for counts 1, 127, 128 and 257. A 90-second parent deadline kills and reaps both
+workers on failure. It exercises the same collective enqueue implementation used
+by the engine, with native NCCL rank initialization.
+
+An isolated NCCL 2.32.7 wheel can be installed without replacing system NCCL:
+
+```bash
+uv pip install --python .venv/bin/python --no-deps \
+  --target rust/engine/artifacts/nccl-multirank nvidia-nccl-cu13==2.32.7
+ln -sf libnccl.so.2 rust/engine/artifacts/nccl-multirank/nvidia/nccl/lib/libnccl.so
+LD_LIBRARY_PATH="$PWD/rust/engine/artifacts/nccl-multirank/nvidia/nccl/lib:/usr/local/cuda-13.2/lib64" \
+  cargo test --release --offline --manifest-path rust/Cargo.toml -p engine \
+  --features nccl nccl_two_processes_share_one_gpu -- --ignored --nocapture
+```
+
+This test passed on the RTX 6000D with NCCL 2.32.7: both processes performed all
+reductions correctly on device 0. System NCCL 2.25 remains installed and is still
+usable for the ordinary native single-rank test. The experimental test fails
+explicitly with older NCCL; a blanket `--ignored` run therefore needs the newer
+library or `--skip nccl_two_processes_share_one_gpu`. It does not validate physical
+PCIe/NVLink, network transport, or whole-model multi-process inference. See
+[NVIDIA's feature constraints](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html#nccl-multi-rank-gpu-enable).

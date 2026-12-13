@@ -382,4 +382,138 @@ mod nccl_tests {
         assert_eq!(output.to_host_vec().sync_on(&stream)?, vec![1f32; 128]);
         Ok(())
     }
+
+    #[tokio::test]
+    #[ignore = "requires isolated NCCL >=2.30 for experimental two-process ranks on one GPU"]
+    async fn nccl_two_processes_share_one_gpu() -> Result<()> {
+        use cudarc::nccl::{result, sys};
+        use std::{
+            process::{Child, Command},
+            time::{Duration, Instant},
+        };
+        const WORKER: &str = "LLM_LAB_NCCL_PROBE_RANK";
+        const ID_FILE: &str = "LLM_LAB_NCCL_PROBE_ID";
+        let version = result::get_nccl_version()
+            .map_err(|error| anyhow::anyhow!("NCCL version query failed: {}", error.0 as i32))?;
+        ensure!(
+            version >= 23000,
+            "multi-rank GPU probe requires NCCL >=2.30, found {version}"
+        );
+        if let Ok(rank) = std::env::var(WORKER) {
+            let rank: i32 = rank.parse()?;
+            ensure!((0..2).contains(&rank), "invalid probe rank");
+            let bytes = std::fs::read(std::env::var(ID_FILE)?)?;
+            let internal: Vec<_> = bytes
+                .into_iter()
+                .map(|value| value as std::ffi::c_char)
+                .collect();
+            let id = sys::ncclUniqueId {
+                internal: internal
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("invalid NCCL unique ID size"))?,
+            };
+            let device = Context::new(0)?;
+            let policy: Arc<dyn SchedulingPolicy> = Arc::new(SingleStream::new(&device)?);
+            let stream = policy.next_stream()?;
+            device.bind_to_thread()?;
+            let mut handle = std::ptr::null_mut();
+            // Each process owns one rank/context. NCCL >=2.30 explicitly enables
+            // this shared-device experiment; the parent bounds process lifetime.
+            let status = unsafe { result::comm_init_rank(&mut handle, 2, id, rank) };
+            let worker = NcclRank {
+                handle: Mutex::new(handle as usize),
+                stream: stream.clone(),
+            };
+            ensure!(
+                matches!(status, Ok(result::NcclStatus::Success)) && !handle.is_null(),
+                "NCCL rank initialization failed"
+            );
+            let mut collective = Collective::simulated(1);
+            collective.nccl = Some(vec![worker]);
+            let collective = Arc::new(collective);
+            for count in [1, 127, 128, 257] {
+                let input: Vec<_> = (0..count)
+                    .map(|index| rank as f32 + 1.0 + (index % 8) as f32 / 8.0)
+                    .collect();
+                let expected: Vec<_> = (0..count)
+                    .map(|index| 3.0 + (index % 8) as f32 / 4.0)
+                    .collect();
+                let mut values = api::copy_host_vec_to_device(&Arc::new(input.clone()))
+                    .schedule(&policy)?
+                    .await?;
+                cuda_async::device_operation::with_context(|exec| {
+                    cuda_async::device_operation::value(unsafe {
+                        collective.all_reduce(0, &mut values, exec)
+                    })
+                })
+                .schedule(&policy)?
+                .await??;
+                assert_eq!(values.to_host_vec().schedule(&policy)?.await?, expected);
+                let mut values = api::copy_host_vec_to_device(&Arc::new(
+                    input.into_iter().map(bf16::from_f32).collect(),
+                ))
+                .schedule(&policy)?
+                .await?;
+                cuda_async::device_operation::with_context(|exec| {
+                    cuda_async::device_operation::value(unsafe {
+                        collective.all_reduce(0, &mut values, exec)
+                    })
+                })
+                .schedule(&policy)?
+                .await??;
+                let actual = values.to_host_vec().schedule(&policy)?.await?;
+                assert_eq!(
+                    actual.iter().map(|v| v.to_f32()).collect::<Vec<_>>(),
+                    expected
+                );
+            }
+            eprintln!("native NCCL {version}: rank {rank}/2 passed FP32/BF16 all-reduce on GPU 0");
+            return Ok(());
+        }
+        let _gpu = crate::runner::GPU_TEST_LOCK.lock().await;
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("unique-id.bin");
+        let id = result::get_uniqueid()
+            .map_err(|error| anyhow::anyhow!("NCCL unique ID failed: {}", error.0 as i32))?;
+        std::fs::write(&path, id.internal.map(|value| value as u8))?;
+        struct Workers(Vec<Child>);
+        impl Drop for Workers {
+            fn drop(&mut self) {
+                for worker in &mut self.0 {
+                    let _ = worker.kill();
+                    let _ = worker.wait();
+                }
+            }
+        }
+        let mut workers = Workers(Vec::new());
+        for rank in 0..2 {
+            workers.0.push(Command::new(std::env::current_exe()?)
+                .args(["--exact", "runner::model::qwen3_5::collective::nccl_tests::nccl_two_processes_share_one_gpu", "--ignored", "--nocapture"])
+                .env(WORKER, rank.to_string()).env(ID_FILE, &path)
+                .env("NCCL_MULTI_RANK_GPU_ENABLE", "1").env("NCCL_MAX_CTAS", "2")
+                .env("NCCL_NVLS_ENABLE", "0").env("NCCL_NET_GDR_LEVEL", "LOC")
+                .spawn()?);
+        }
+        let deadline = Instant::now() + Duration::from_secs(90);
+        loop {
+            let mut finished = 0;
+            for worker in &mut workers.0 {
+                if let Some(status) = worker.try_wait()? {
+                    ensure!(status.success(), "NCCL probe worker failed: {status}");
+                    finished += 1;
+                }
+            }
+            if finished == 2 {
+                break;
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "two-process NCCL probe timed out; workers will be terminated"
+            );
+            // Poll subprocess exit, not GPU submission ordering. Drop kills both
+            // workers on any failure so a blocked NCCL rank cannot outlive a test.
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
+    }
 }
