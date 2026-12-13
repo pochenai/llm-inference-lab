@@ -16,7 +16,7 @@ pub use config::{
 };
 pub use engine::Qwen3_5Engine;
 pub use graph::CudaGraphMetrics as Qwen3_5CudaGraphMetrics;
-pub use parallel::{Qwen3_5ParallelContext, Qwen3_5ParallelEngine};
+pub use parallel::{Qwen3_5ParallelConfig, Qwen3_5ParallelContext, Qwen3_5ParallelEngine};
 pub use pool::{Qwen3_5PrefixState, Qwen3_5SessionState, Qwen3_5StatePool};
 pub use state::{Qwen3_5Context, Qwen3_5ExecutionView};
 pub use workspace::WorkspaceMetrics as Qwen3_5WorkspaceMetrics;

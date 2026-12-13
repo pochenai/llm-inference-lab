@@ -137,6 +137,7 @@ pub struct Qwen3_5Engine<T: DType = bf16> {
     local_config: Qwen3_5Config,
     partition: Partition,
     collective: Option<Arc<Collective>>,
+    expert_collective: Option<Arc<Collective>>,
     tokenizer: Tokenizer,
     embedding: Weight<T>,
     layers: Vec<Layer<T>>,
@@ -162,9 +163,11 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
             policy,
             Partition {
                 size: 1,
+                attention_size: 1,
                 rank: 0,
                 ep_size: 1,
             },
+            None,
             None,
             &mut Replicas::default(),
         )
@@ -176,6 +179,7 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
         policy: &Arc<dyn SchedulingPolicy>,
         partition: Partition,
         collective: Option<Arc<Collective>>,
+        expert_collective: Option<Arc<Collective>>,
         replicas: &mut Replicas<T>,
     ) -> Result<Self> {
         let loader = WeightLoader::new(path)?;
@@ -195,13 +199,9 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
             config: &super::Qwen3_5TextConfig,
             cache: &mut HashMap<String, Weight<W>>,
         ) -> Result<Weight<W>> {
-            let replicated = !name.contains(".linear_attn.")
-                && !name.contains(".self_attn.")
-                && !(partition.ep_size > 1 && name.contains(".mlp.experts."));
-            if replicated {
-                if let Some(weight) = cache.get(name) {
-                    return Ok(weight.clone());
-                }
+            let key = partition.weight_key(name);
+            if let Some(weight) = cache.get(&key) {
+                return Ok(weight.clone());
             }
             let host = partition.host(name, loader.load_host::<W>(name)?, config)?;
             ensure!(
@@ -211,9 +211,7 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
             );
             *bytes += host.data.len() * size_of::<W>();
             let weight = Weight::from_host(host.data, shape, policy).await?;
-            if replicated {
-                cache.insert(name.to_owned(), weight.clone());
-            }
+            cache.insert(key, weight.clone());
             Ok(weight)
         }
         macro_rules! load {
@@ -398,6 +396,7 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
             local_config,
             partition,
             collective,
+            expert_collective,
             tokenizer,
             embedding,
             layers,
@@ -765,7 +764,8 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
 
     fn expert_offset(&self) -> Option<usize> {
         (self.partition.ep_size > 1).then_some(
-            self.partition.rank * self.config.text_config.num_experts / self.partition.ep_size,
+            self.partition.expert_rank() * self.config.text_config.num_experts
+                / self.partition.ep_size,
         )
     }
 
@@ -811,7 +811,7 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
         // Preserve the complete projection's BF16 rounding boundary: sum FP32
         // partials before converting once, avoiding layer-wise rounding drift.
         let mut partial = linear_f32(scratch, input, weight, exec)?;
-        collective.all_reduce(self.partition.rank, &mut partial, exec)?;
+        collective.all_reduce(self.partition.attention_rank(), &mut partial, exec)?;
         let mut out = scratch.activation(
             &[partial.shape()[0] as usize, partial.shape()[1] as usize],
             exec,
@@ -1294,8 +1294,8 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
             if self.partition.ep_size > 1 {
                 // Exactly one owner contributes each selected expert slot. The
                 // shared expert remains replicated and is added after this sum.
-                self.collective.as_ref().unwrap().all_reduce(
-                    self.partition.rank,
+                self.expert_collective.as_ref().unwrap().all_reduce(
+                    self.partition.expert_rank(),
                     &mut routed,
                     exec,
                 )?;

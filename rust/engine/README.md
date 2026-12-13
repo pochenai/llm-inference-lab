@@ -1205,10 +1205,13 @@ projections keep their partial hidden states in FP32; all-reduce completes befor
 the single BF16 conversion and residual. This preserves the original operator's
 rounding boundary. Kernel selection also uses the original projection width so
 sharding does not accidentally switch a projection to the vectorized router path.
-With EP=1, expert matrices and computation are replicated across TP ranks. With
-EP equal to TP, each rank loads a contiguous group of complete routed experts;
-expert MLP matrices are never tensor-sharded. Shared experts, embeddings and the
-LM head remain replicated. Routed expert slots are summed before the shared
+Stage TP is the total rank width, following SGLang's launch convention. Attention
+TP defaults to that width but may be a smaller positive divisor. Contiguous
+attention groups then replicate the same tokens with independent KV/recurrent
+state. EP independently divides the stage rank width and expert count: each EP
+group assigns whole experts to its members, and multiple EP groups replicate the
+same logical work. Expert MLP matrices are never split by TP. Shared experts,
+embeddings and the LM head remain replicated. Routed expert slots are summed before the shared
 expert is added, so shared contributions are counted once. All ranks participate
 in that sum even if none of the selected experts is local.
 
@@ -1222,9 +1225,9 @@ cargo run --release --manifest-path rust/Cargo.toml -p engine \
   --model-dir ../models/Qwen3.5-35B-A3B --tp-size 2 --ep-size 2 --devices 0 --simulate
 ```
 
-For distinct local GPUs, enable NCCL. `cudarc` supplies the NCCL 2.25 ABI and uses
-the installed `libnccl`; no NCCL source build or generated device headers are
-needed. Rank work uses one fixed cuTile stream per GPU:
+For distinct local GPUs, enable NCCL. `cudarc` uses the classic NCCL host ABI
+and the installed `libnccl`; no NCCL source build or generated device headers
+are needed. The system runtime on this host is now NCCL 2.32.3. Rank work uses one fixed cuTile stream per GPU:
 
 ```bash
 cargo run --release --manifest-path rust/Cargo.toml -p engine --features nccl \
@@ -1259,9 +1262,29 @@ reported numerical limits, not evidence of multi-GPU performance or general qual
 parity. Expert routing can amplify small BF16 differences across forty layers.
 
 `--tp-size 2 --ep-size 2` uses two physical GPUs (or two logical ranks on the one
-simulation GPU). EP does not multiply the GPU allocation. The only supported EP
-widths are 1 and TP size; other combinations fail before loading weights. EP=1
-is useful for isolating TP correctness but keeps every routed expert on each GPU.
+simulation GPU). EP does not multiply the GPU allocation. Attention TP and EP
+must be positive divisors of stage TP, and EP must divide the expert count. EP=1
+keeps every routed expert on each GPU. No width ratio implicitly enables expert TP.
+
+To use attention TP=2 with EP=4, allocate four stage ranks:
+
+```bash
+cargo run --release --offline --manifest-path rust/Cargo.toml -p engine \
+  --example qwen3_5_parallel -- \
+  --model-dir ../models/Qwen3.5-35B-A3B \
+  --tp-size 4 --attention-tp-size 2 --ep-size 4 --devices 0 --simulate
+```
+
+Attention groups are `[0,1]` and `[2,3]`; EP spans `[0,1,2,3]`. With EP=2,
+expert groups become `[0,1]` and `[2,3]` instead. The same batch is replicated
+across groups; there are no independent internal attention-DP request queues.
+Matching group memberships share a communicator. In simulation, identical frozen
+weight shards are shared across replicated groups. Physical mode requires four
+distinct devices for stage TP=4. `--tp-size 2 --ep-size 4` is invalid because two
+stage ranks cannot form a four-rank EP group; set stage TP=4 and attention TP=2.
+SGLang derives smaller attention groups using attention-DP/CP dimensions. Our
+explicit attention width preserves its contiguous membership pattern with a
+single coordinator and replicated work, not SGLang's independent DP scheduling.
 
 The EP baseline retains selected-token slots on all ranks. Non-owner slots write
 zero and the owner computes its complete expert. It uses all-reduce for combine,
@@ -1274,7 +1297,8 @@ QWEN35_TEST_MODEL=/absolute/path/to/checkpoint \
   expert_shards_match_replicated_experts -- --ignored --nocapture
 ```
 
-Validation on the single RTX 6000D (2026-12-13):
+Initial baseline validation on the single RTX 6000D (2026-12-13), before the
+additional operator-group and native multi-rank tests below:
 
 - All 32 Qwen3.5 tests passed with `--features nccl`: 24 ordinary tests and all
   eight opt-in tests using the existing tiny fixture and independent reference.
@@ -1311,9 +1335,26 @@ LD_LIBRARY_PATH="$PWD/rust/engine/artifacts/nccl-multirank/nvidia/nccl/lib:/usr/
 ```
 
 This test passed on the RTX 6000D with NCCL 2.32.7: both processes performed all
-reductions correctly on device 0. System NCCL 2.25 remains installed and is still
-usable for the ordinary native single-rank test. The experimental test fails
-explicitly with older NCCL; a blanket `--ignored` run therefore needs the newer
-library or `--skip nccl_two_processes_share_one_gpu`. It does not validate physical
+reductions correctly on device 0. The system packages were subsequently upgraded
+through APT from `2.25.1-1+cuda12.8` to `2.32.3-1+cuda12.9` (both `libnccl2` and
+`libnccl-dev`). Both packages remain held; the CUDA toolkit and driver were not
+upgraded. The original `.deb` packages are saved in
+`rust/engine/artifacts/nccl-rollback/`. The same probe also passed with the new
+system runtime (version query `23203`), without a `LD_LIBRARY_PATH` override:
+
+```bash
+cargo test --release --offline --manifest-path rust/Cargo.toml -p engine \
+  --features nccl nccl_two_processes_share_one_gpu -- --ignored --nocapture
+```
+
+The experimental test fails explicitly with NCCL older than 2.30; a blanket
+`--ignored` run on those hosts needs a newer library or
+`--skip nccl_two_processes_share_one_gpu`. It does not validate physical
 PCIe/NVLink, network transport, or whole-model multi-process inference. See
 [NVIDIA's feature constraints](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html#nccl-multi-rank-gpu-enable).
+
+The independent-group revision was validated with stage TP=4 and attention TP=2,
+using EP=4 and EP=2. Both the tiny fixture and actual Qwen3.5-35B-A3B produced
+exactly the same logits as the stage TP=2/attention TP=2/EP=2 reference for five-token
+prefill and two cached decode steps. All 25 ordinary Qwen3.5 regression tests also
+passed against system NCCL 2.32.3. Physical four-GPU group execution remains untested.

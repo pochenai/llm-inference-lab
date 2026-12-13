@@ -19,9 +19,68 @@ use crate::runner::{
     model::CausalModel,
 };
 
+/// Stage rank width and independent operator group widths. All groups execute
+/// the same logical step; narrower groups explicitly replicate that work.
+#[derive(Clone, Copy, Debug)]
+pub struct Qwen3_5ParallelConfig {
+    pub tp_size: usize,
+    pub attention_tp_size: usize,
+    pub ep_size: usize,
+}
+
+impl Qwen3_5ParallelConfig {
+    fn partition(self, rank: usize) -> Partition {
+        Partition {
+            size: self.tp_size,
+            attention_size: self.attention_tp_size,
+            ep_size: self.ep_size,
+            rank,
+        }
+    }
+}
+
+struct Groups {
+    attention: Vec<Arc<Collective>>,
+    experts: Vec<Arc<Collective>>,
+    all: Arc<Vec<Arc<Collective>>>,
+}
+impl Groups {
+    fn build(
+        layout: Qwen3_5ParallelConfig,
+        mut create: impl FnMut(&[usize]) -> Result<Collective>,
+    ) -> Result<Self> {
+        let mut all = Vec::new();
+        let mut attention = Vec::with_capacity(layout.tp_size);
+        for start in (0..layout.tp_size).step_by(layout.attention_tp_size) {
+            let members: Vec<_> = (start..start + layout.attention_tp_size).collect();
+            let group = Arc::new(create(&members)?);
+            attention.extend((0..layout.attention_tp_size).map(|_| group.clone()));
+            all.push(group);
+        }
+        let experts = if layout.ep_size == layout.attention_tp_size {
+            attention.clone()
+        } else {
+            let mut experts = Vec::with_capacity(layout.tp_size);
+            for start in (0..layout.tp_size).step_by(layout.ep_size) {
+                let members: Vec<_> = (start..start + layout.ep_size).collect();
+                let group = Arc::new(create(&members)?);
+                experts.extend((0..layout.ep_size).map(|_| group.clone()));
+                all.push(group);
+            }
+            experts
+        };
+        Ok(Self {
+            attention,
+            experts,
+            all: Arc::new(all),
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Partition {
     pub size: usize,
+    pub attention_size: usize,
     pub rank: usize,
     pub ep_size: usize,
 }
@@ -33,9 +92,11 @@ impl Partition {
             "invalid TP rank or size"
         );
         ensure!(
-            self.ep_size == 1 || self.ep_size == self.size,
-            "EP size must be 1 (replicated experts) or equal TP size (whole expert ownership)"
+            self.attention_size > 0 && self.size % self.attention_size == 0,
+            "attention TP size must be a positive divisor of stage TP width"
         );
+        ensure!(self.ep_size > 0 && self.size % self.ep_size == 0,
+            "EP size must divide stage TP width; for attention TP=2/EP=4 use --tp-size 4 --attention-tp-size 2 --ep-size 4");
         ensure!(
             global.text_config.num_experts % self.ep_size == 0,
             "EP size must divide the expert count"
@@ -44,37 +105,59 @@ impl Partition {
         let c = &mut config.text_config;
         for heads in [c.num_attention_heads, c.linear_num_value_heads] {
             ensure!(
-                heads % self.size == 0,
+                heads % self.attention_size == 0,
                 "TP size must divide query and DeltaNet head counts"
             );
         }
         ensure!(
-            c.num_key_value_heads % self.size == 0 || self.size % c.num_key_value_heads == 0,
+            c.num_key_value_heads % self.attention_size == 0
+                || self.attention_size % c.num_key_value_heads == 0,
             "KV heads must divide TP size or be divisible by it"
         );
-        c.num_attention_heads /= self.size;
-        c.num_key_value_heads = (c.num_key_value_heads / self.size).max(1);
+        c.num_attention_heads /= self.attention_size;
+        c.num_key_value_heads = (c.num_key_value_heads / self.attention_size).max(1);
         ensure!(
-            c.linear_num_key_heads % self.size == 0 || self.size % c.linear_num_key_heads == 0,
+            c.linear_num_key_heads % self.attention_size == 0
+                || self.attention_size % c.linear_num_key_heads == 0,
             "DeltaNet key heads must divide TP size or be divisible by it"
         );
-        c.linear_num_key_heads = (c.linear_num_key_heads / self.size).max(1);
-        c.linear_num_value_heads /= self.size;
+        c.linear_num_key_heads = (c.linear_num_key_heads / self.attention_size).max(1);
+        c.linear_num_value_heads /= self.attention_size;
         config.validate()?;
         Ok(config)
     }
 
+    pub fn attention_rank(self) -> usize {
+        self.rank % self.attention_size
+    }
+    pub fn expert_rank(self) -> usize {
+        self.rank % self.ep_size
+    }
+    pub fn weight_key(self, name: &str) -> String {
+        if name.contains(".linear_attn.") || name.contains(".self_attn.") {
+            format!(
+                "{name}:attention:{}:{}",
+                self.attention_size,
+                self.attention_rank()
+            )
+        } else if name.contains(".mlp.experts.") {
+            format!("{name}:experts:{}:{}", self.ep_size, self.expert_rank())
+        } else {
+            name.to_owned()
+        }
+    }
+
     fn range(self, width: usize) -> Range<usize> {
-        let local = width / self.size;
-        self.rank * local..(self.rank + 1) * local
+        let local = width / self.attention_size;
+        self.attention_rank() * local..(self.attention_rank() + 1) * local
     }
 
     fn key_range(self, heads: usize, dim: usize) -> Range<usize> {
-        let count = (heads / self.size).max(1);
-        let first = if heads >= self.size {
-            self.rank * count
+        let count = (heads / self.attention_size).max(1);
+        let first = if heads >= self.attention_size {
+            self.attention_rank() * count
         } else {
-            self.rank / (self.size / heads)
+            self.attention_rank() / (self.attention_size / heads)
         };
         first * dim..(first + count) * dim
     }
@@ -85,13 +168,19 @@ impl Partition {
         mut host: HostTensor<W>,
         c: &Qwen3_5TextConfig,
     ) -> Result<HostTensor<W>> {
-        if self.size == 1 {
+        if self.attention_size == 1 && self.ep_size == 1 {
             return Ok(host);
         }
         let kh = c.linear_num_key_heads * c.linear_key_head_dim;
         let vh = c.linear_num_value_heads * c.linear_value_head_dim;
         let (rows, expected_rows) = if self.ep_size > 1 && name.contains(".mlp.experts.") {
-            (vec![self.range(c.num_experts)], c.num_experts)
+            (
+                vec![
+                    self.expert_rank() * (c.num_experts / self.ep_size)
+                        ..(self.expert_rank() + 1) * (c.num_experts / self.ep_size),
+                ],
+                c.num_experts,
+            )
         } else if name.ends_with("linear_attn.in_proj_qkv.weight")
             || name.ends_with("linear_attn.conv1d.weight")
         {
@@ -199,6 +288,7 @@ impl<T: DType> Default for Replicas<T> {
 pub struct Qwen3_5ParallelEngine<T: DType = bf16> {
     ranks: Vec<Arc<Qwen3_5Engine<T>>>,
     collective: Arc<Collective>,
+    groups: Arc<Vec<Arc<Collective>>>,
     admission: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -223,38 +313,29 @@ impl<T: WeightElement + ElementType> Qwen3_5ParallelEngine<T> {
     pub async fn simulated(
         path: &Path,
         device: usize,
-        tp_size: usize,
-        ep_size: usize,
+        layout: Qwen3_5ParallelConfig,
     ) -> Result<Self> {
-        ensure!(tp_size > 0, "TP size must be positive");
         ensure!(
             T::DTYPE == bf16::DTYPE || T::DTYPE == f32::DTYPE,
             "parallel execution supports BF16 and FP32 only"
         );
         let config: Qwen3_5Config = WeightLoader::new(path)?.config()?;
         config.validate()?;
-        Partition {
-            size: tp_size,
-            rank: 0,
-            ep_size,
-        }
-        .local_config(&config)?;
-        let collective = Arc::new(Collective::simulated(tp_size));
+        layout.partition(0).local_config(&config)?;
+        let collective = Arc::new(Collective::simulated(layout.tp_size));
+        let groups = Groups::build(layout, |members| Ok(Collective::simulated(members.len())))?;
         let context = Context::new(device)?;
         let mut replicas = Replicas::default();
-        let mut ranks = Vec::with_capacity(tp_size);
-        for rank in 0..tp_size {
+        let mut ranks = Vec::with_capacity(layout.tp_size);
+        for rank in 0..layout.tp_size {
             let policy: Arc<dyn SchedulingPolicy> = Arc::new(SingleStream::new(&context)?);
             ranks.push(Arc::new(
                 Qwen3_5Engine::load_partition(
                     path,
                     &policy,
-                    Partition {
-                        size: tp_size,
-                        rank,
-                        ep_size,
-                    },
-                    Some(collective.clone()),
+                    layout.partition(rank),
+                    Some(groups.attention[rank].clone()),
+                    Some(groups.experts[rank].clone()),
                     &mut replicas,
                 )
                 .await?,
@@ -263,26 +344,30 @@ impl<T: WeightElement + ElementType> Qwen3_5ParallelEngine<T> {
         Ok(Self {
             ranks,
             collective,
+            groups: groups.all,
             admission: Arc::default(),
         })
     }
 
-    /// Use one NCCL rank per distinct GPU in this execution domain.
+    /// Use one NCCL rank per distinct device, with operator groups over that world.
     #[cfg(feature = "nccl")]
-    pub async fn nccl(path: &Path, devices: &[usize], ep_size: usize) -> Result<Self> {
-        ensure!(!devices.is_empty(), "provide at least one GPU");
+    pub async fn nccl(
+        path: &Path,
+        devices: &[usize],
+        layout: Qwen3_5ParallelConfig,
+    ) -> Result<Self> {
+        ensure!(
+            !devices.is_empty() && devices.len() == layout.tp_size,
+            "provide one device per stage TP rank"
+        );
+        ensure!(devices.iter().enumerate().all(|(index, device)| !devices[..index].contains(device)), "physical NCCL ranks require distinct devices; use --simulate for threaded logical ranks");
         ensure!(
             T::DTYPE == bf16::DTYPE || T::DTYPE == f32::DTYPE,
             "parallel execution supports BF16 and FP32 only"
         );
         let config: Qwen3_5Config = WeightLoader::new(path)?.config()?;
         config.validate()?;
-        Partition {
-            size: devices.len(),
-            rank: 0,
-            ep_size,
-        }
-        .local_config(&config)?;
+        layout.partition(0).local_config(&config)?;
         let mut policies: Vec<Arc<dyn SchedulingPolicy>> = Vec::with_capacity(devices.len());
         let mut streams = Vec::with_capacity(devices.len());
         for &device in devices {
@@ -291,19 +376,20 @@ impl<T: WeightElement + ElementType> Qwen3_5ParallelEngine<T> {
             streams.push(policy.next_stream()?);
             policies.push(policy);
         }
-        let collective = Arc::new(Collective::nccl(&streams)?);
+        let collective = Arc::new(Collective::simulated(layout.tp_size));
+        let groups = Groups::build(layout, |members| {
+            let streams: Vec<_> = members.iter().map(|&rank| streams[rank].clone()).collect();
+            Collective::nccl(&streams)
+        })?;
         let mut ranks = Vec::with_capacity(devices.len());
         for (rank, policy) in policies.iter().enumerate() {
             ranks.push(Arc::new(
                 Qwen3_5Engine::load_partition(
                     path,
                     policy,
-                    Partition {
-                        size: devices.len(),
-                        rank,
-                        ep_size,
-                    },
-                    Some(collective.clone()),
+                    layout.partition(rank),
+                    Some(groups.attention[rank].clone()),
+                    Some(groups.experts[rank].clone()),
                     &mut Replicas::default(),
                 )
                 .await?,
@@ -312,6 +398,7 @@ impl<T: WeightElement + ElementType> Qwen3_5ParallelEngine<T> {
         Ok(Self {
             ranks,
             collective,
+            groups: groups.all,
             admission: Arc::default(),
         })
     }
@@ -363,6 +450,7 @@ impl<T: WeightElement + ElementType> Qwen3_5ParallelEngine<T> {
             let tokens = tokens.to_vec();
             let runtime = runtime.clone();
             let collective = self.collective.clone();
+            let groups = self.groups.clone();
             let admission = admission.clone();
             jobs.push(tokio::task::spawn_blocking(move || {
                 let _admission = admission;
@@ -373,6 +461,9 @@ impl<T: WeightElement + ElementType> Qwen3_5ParallelEngine<T> {
                     result.unwrap_or_else(|_| Err(anyhow::anyhow!("parallel rank panicked")));
                 if let Err(error) = &result {
                     collective.abort(error.to_string());
+                    for group in groups.iter() {
+                        group.abort(error.to_string());
+                    }
                 }
                 (state, result)
             }));
@@ -392,6 +483,9 @@ impl<T: WeightElement + ElementType> Qwen3_5ParallelEngine<T> {
                 }
                 Err(error) => {
                     self.collective.abort(error.to_string());
+                    for group in self.groups.iter() {
+                        group.abort(error.to_string());
+                    }
                     failure.get_or_insert(error.into());
                 }
             }
@@ -426,6 +520,7 @@ mod tests {
                 size: 2,
                 rank,
                 ep_size: 1,
+                attention_size: 2,
             };
             let local = partition.local_config(&config)?;
             assert_eq!(local.text_config.linear_num_value_heads, 16);
@@ -453,30 +548,35 @@ mod tests {
             size: 4,
             rank: 0,
             ep_size: 1,
+            attention_size: 4,
         };
         let second = Partition {
             size: 4,
             rank: 1,
             ep_size: 1,
+            attention_size: 4,
         };
         let third = Partition {
             size: 4,
             rank: 2,
             ep_size: 1,
+            attention_size: 4,
         };
         assert_eq!(first.key_range(2, 256), second.key_range(2, 256));
         assert_ne!(first.key_range(2, 256), third.key_range(2, 256));
         assert!(Partition {
             size: 3,
             rank: 0,
-            ep_size: 1
+            ep_size: 1,
+            attention_size: 3
         }
         .local_config(&config)
         .is_err());
         assert!(Partition {
             size: 0,
             rank: 0,
-            ep_size: 1
+            ep_size: 1,
+            attention_size: 0
         }
         .local_config(&config)
         .is_err());
@@ -508,7 +608,16 @@ mod tests {
         }
         drop(state);
         drop(model);
-        let parallel = Qwen3_5ParallelEngine::<bf16>::simulated(&path, 0, 2, 1).await?;
+        let parallel = Qwen3_5ParallelEngine::<bf16>::simulated(
+            &path,
+            0,
+            Qwen3_5ParallelConfig {
+                tp_size: 2,
+                attention_tp_size: 2,
+                ep_size: 1,
+            },
+        )
+        .await?;
         let mut context = parallel.new_context(capacity).await?;
         for (tokens, (expected_token, expected)) in reference {
             let end = tokens.len();
@@ -561,7 +670,16 @@ mod tests {
         }
         drop(state);
         drop(model);
-        let parallel = Qwen3_5ParallelEngine::<f32>::simulated(&path, 0, 2, 1).await?;
+        let parallel = Qwen3_5ParallelEngine::<f32>::simulated(
+            &path,
+            0,
+            Qwen3_5ParallelConfig {
+                tp_size: 2,
+                attention_tp_size: 2,
+                ep_size: 1,
+            },
+        )
+        .await?;
         let mut context = parallel.new_context(16).await?;
         for (end, (expected_token, expected)) in [5, 6, 7].into_iter().zip(reference) {
             let (token, logits) = parallel
@@ -589,6 +707,7 @@ mod tests {
             size: 8,
             rank: 3,
             ep_size: 8,
+            attention_size: 8,
         };
         partition.local_config(&config)?;
         let data: Vec<_> = (0..256 * 6).collect();
@@ -602,7 +721,7 @@ mod tests {
         )?;
         assert_eq!(local.shape, [32, 2, 3]);
         assert_eq!(local.data, data[96 * 6..128 * 6]);
-        for ep_size in [0, 2, 4, 16] {
+        for ep_size in [0, 3, 16] {
             assert!(Partition {
                 ep_size,
                 ..partition
@@ -618,7 +737,16 @@ mod tests {
     async fn expert_shards_match_replicated_experts() -> Result<()> {
         let _gpu = crate::runner::GPU_TEST_LOCK.lock().await;
         let path = std::path::PathBuf::from(std::env::var("QWEN35_TEST_MODEL")?);
-        let model = Qwen3_5ParallelEngine::<bf16>::simulated(&path, 0, 2, 1).await?;
+        let model = Qwen3_5ParallelEngine::<bf16>::simulated(
+            &path,
+            0,
+            Qwen3_5ParallelConfig {
+                tp_size: 2,
+                attention_tp_size: 2,
+                ep_size: 1,
+            },
+        )
+        .await?;
         let mut state = model.new_context(16).await?;
         let tokens = [1, 7, 9, 3, 12, 5, 8];
         let mut reference = Vec::new();
@@ -627,7 +755,16 @@ mod tests {
         }
         drop(state);
         drop(model);
-        let parallel = Qwen3_5ParallelEngine::<bf16>::simulated(&path, 0, 2, 2).await?;
+        let parallel = Qwen3_5ParallelEngine::<bf16>::simulated(
+            &path,
+            0,
+            Qwen3_5ParallelConfig {
+                tp_size: 2,
+                attention_tp_size: 2,
+                ep_size: 2,
+            },
+        )
+        .await?;
         let mut context = parallel.new_context(16).await?;
         assert!(parallel
             .step_with_logits(&[u32::MAX], &mut context)
@@ -749,6 +886,136 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stage_width_and_operator_groups_follow_explicit_memberships() -> Result<()> {
+        let config = super::super::config::tests::config();
+        let layout = Qwen3_5ParallelConfig {
+            tp_size: 4,
+            attention_tp_size: 2,
+            ep_size: 4,
+        };
+        let mut built = Vec::new();
+        let groups = Groups::build(layout, |members| {
+            built.push(members.to_vec());
+            Ok(Collective::simulated(members.len()))
+        })?;
+        assert_eq!(built, [vec![0, 1], vec![2, 3], vec![0, 1, 2, 3]]);
+        assert!(Arc::ptr_eq(&groups.attention[0], &groups.attention[1]));
+        assert!(!Arc::ptr_eq(&groups.attention[0], &groups.attention[2]));
+        assert!(groups
+            .experts
+            .iter()
+            .all(|group| Arc::ptr_eq(group, &groups.experts[0])));
+        for rank in 0..4 {
+            let partition = layout.partition(rank);
+            let local = partition.local_config(&config)?;
+            assert_eq!(local.text_config.num_attention_heads, 8);
+            assert_eq!(partition.attention_rank(), rank % 2);
+            assert_eq!(partition.expert_rank(), rank);
+        }
+        assert_eq!(
+            layout
+                .partition(0)
+                .weight_key("layer.self_attn.q_proj.weight"),
+            layout
+                .partition(2)
+                .weight_key("layer.self_attn.q_proj.weight")
+        );
+        assert_ne!(
+            layout
+                .partition(0)
+                .weight_key("layer.mlp.experts.down_proj"),
+            layout
+                .partition(2)
+                .weight_key("layer.mlp.experts.down_proj")
+        );
+        let narrower_ep = Qwen3_5ParallelConfig {
+            ep_size: 2,
+            ..layout
+        };
+        let groups = Groups::build(narrower_ep, |members| {
+            Ok(Collective::simulated(members.len()))
+        })?;
+        assert_eq!(groups.all.len(), 2);
+        assert!(Arc::ptr_eq(&groups.attention[2], &groups.experts[2]));
+        assert_eq!(narrower_ep.partition(3).expert_rank(), 1);
+        assert_eq!(
+            narrower_ep
+                .partition(1)
+                .weight_key("layer.mlp.experts.down_proj"),
+            narrower_ep
+                .partition(3)
+                .weight_key("layer.mlp.experts.down_proj")
+        );
+        assert!(Qwen3_5ParallelConfig {
+            tp_size: 2,
+            ..layout
+        }
+        .partition(0)
+        .local_config(&config)
+        .is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires QWEN35_TEST_MODEL (tiny fixture or real checkpoint)"]
+    async fn attention_two_expert_four_matches_the_two_rank_reference() -> Result<()> {
+        let _gpu = crate::runner::GPU_TEST_LOCK.lock().await;
+        let path = std::path::PathBuf::from(std::env::var("QWEN35_TEST_MODEL")?);
+        let baseline = Qwen3_5ParallelEngine::<bf16>::simulated(
+            &path,
+            0,
+            Qwen3_5ParallelConfig {
+                tp_size: 2,
+                attention_tp_size: 2,
+                ep_size: 2,
+            },
+        )
+        .await?;
+        let mut state = baseline.new_context(16).await?;
+        let tokens = [1, 7, 9, 3, 12, 5, 8];
+        let mut expected = Vec::new();
+        for end in [5, 6, 7] {
+            expected.push(
+                baseline
+                    .step_with_logits(&tokens[..end], &mut state)
+                    .await?,
+            );
+        }
+        drop(state);
+        drop(baseline);
+        // EP=4 spans the two attention groups; EP=2 creates two expert replicas.
+        // Both run one agreed history and must retain identical model semantics.
+        for ep_size in [4, 2] {
+            let model = Qwen3_5ParallelEngine::<bf16>::simulated(
+                &path,
+                0,
+                Qwen3_5ParallelConfig {
+                    tp_size: 4,
+                    attention_tp_size: 2,
+                    ep_size,
+                },
+            )
+            .await?;
+            let mut state = model.new_context(16).await?;
+            for (end, (token, logits)) in [5, 6, 7].into_iter().zip(&expected) {
+                let actual = model.step_with_logits(&tokens[..end], &mut state).await?;
+                let max = actual
+                    .1
+                    .iter()
+                    .zip(logits)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0f32, f32::max);
+                eprintln!(
+                    "stage=4 attention=2 EP={ep_size}, end={end}, maximum logit difference={max}"
+                );
+                assert_eq!(actual.0, *token);
+                assert_eq!(&actual.1, logits);
             }
         }
         Ok(())

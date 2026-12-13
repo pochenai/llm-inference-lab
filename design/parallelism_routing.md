@@ -63,14 +63,15 @@ SGLang feature parity, and "planned" does not mean implemented by today's engine
   Qwen3.5 attention computation across its ranks. First distributed validation
   uses TP=2. Expert MLP matrices are not TP-sharded in the first supported plan.
 - **Attention Tensor Parallelism (Attention TP)** — planned as the attention
-  operator's explicit group view. Initially it equals stage TP; a different width
-  requires a supported redistribution/replication plan, not implicit internal DP.
+  operator's explicit group view. It defaults to stage TP. A smaller divisor uses
+  contiguous attention groups, explicitly replicating the same logical input and
+  rank-local state across groups; it does not create independent DP schedulers.
 - **Expert Parallelism (EP)** — planned for Qwen3.5 routed experts. EP assigns
   experts across ranks already present in the stage TP group; it does not add a
-  second set of GPUs. EP equal to stage TP assigns each whole routed expert to
-  one rank; EP=1 explicitly replicates expert weights and computation for the
-  same logical step. Expert TP remains 1 in both supported plans. Dense models
-  require EP=1. TP and EP CLI options are composable, not mutually exclusive.
+  second set of GPUs. Each contiguous EP group assigns whole experts to its
+  members. EP may be any positive divisor of stage TP and the expert count;
+  multiple EP groups replicate the same logical work. Expert TP remains 1.
+  Dense models require EP=1. TP and EP options are composable, not mutually exclusive.
 - **Pipeline Parallelism (PP)** — planned layer partitioning and explicit
   stage/microbatch dependencies, with per-stage state ownership.
 - **Data Parallelism Attention (DPA)**, also called **Attention DP** — analyzed
@@ -371,9 +372,9 @@ struct StagePlan {
     layers: Range<usize>,
     ranks: Vec<RankId>,
     tp: GroupId,
-    attention_tp: GroupId,
-    expert_ep: GroupId,
-    expert_tp: GroupId,
+    attention_tp: Vec<GroupId>,
+    expert_ep: Vec<GroupId>,
+    expert_tp: Vec<GroupId>,
     /// Explicit communication memberships; views can overlap or alias.
     groups: Vec<CommunicationGroup>,
 }
@@ -413,13 +414,24 @@ Per-step fences are recorded at submission; completing step N must not wait for
 unrelated later work queued on those streams.
 
 `ParallelConfig` supplies layer/stage partitioning and TP/attention-TP/EP widths
-per stage; omitted attention TP defaults to stage TP. The standalone Qwen3.5
-executor supports EP=1 with replicated expert computation, or EP equal to TP with
-whole-expert ownership. Expert TP is 1; a width ratio never silently enables it.
-A later partitioned-expert plan can derive expert TP from stage width and EP,
-with exact divisibility required. The CLI accepts `--tp-size 8 --ep-size 8`
-together: these describe overlapping groups on the same eight ranks, not sixteen
-GPUs. PP degree is the stage count in the proposed domain API.
+per stage; omitted attention TP defaults to stage TP. Following SGLang's launch
+convention, stage TP is the total rank width, not necessarily the attention
+operator width. Attention TP and EP independently divide that width. Expert
+matrices stay whole; the remaining width creates replicas of the same logical
+work rather than silently enabling expert TP or independent request queues.
+
+For example, `--tp-size 4 --attention-tp-size 2 --ep-size 4` uses four ranks:
+attention groups `[0,1]` and `[2,3]`, expert group `[0,1,2,3]`. The attention groups
+execute the same tokens with separate state. Their identical hidden outputs feed
+the expert phase. `--tp-size 2 --ep-size 4` is invalid under this launch convention;
+EP cannot contain four ranks in a two-rank stage. SGLang expresses a narrower
+attention width through attention DP/CP; this executor uses explicit whole-step
+replication without adding internal DP schedulers. Group membership is the
+reference, not a promise of identical token scheduling or every SGLang CLI flag.
+
+`--tp-size 4 --attention-tp-size 2 --ep-size 2` instead has two expert groups,
+`[0,1]` and `[2,3]`, each owning a complete expert partitioning of the same step.
+PP degree remains the stage count in the proposed domain API.
 `Placement` maps the resulting ranks to actual node/device resources; it is not
 inferred by multiplying every operator's width. This keeps future supported
 non-uniform stage layouts expressible without an internal DP scheduler.
@@ -437,8 +449,10 @@ Validation requires:
   is explicit: GQA head slices and replicated MLA latents are both representable.
 - With no internal Attention DP, a narrower attention group must have an explicit
   supported replication/redistribution plan for the **same logical step**. A width
-  ratio never silently creates more independent schedulers. Initially require
-  attention TP membership to equal stage TP membership.
+  ratio never silently creates more independent schedulers. The standalone
+  executor implements full-step replication across contiguous attention groups;
+  token-disjoint attention scheduling and arbitrary redistribution remain outside
+  this implementation.
 - Each rank executes a compatible collective order, including required empty work.
   Rank failure invalidates affected domain work; partial completion cannot commit it.
 - Collective transport, MoE token dispatch/combine and local expert GEMM are

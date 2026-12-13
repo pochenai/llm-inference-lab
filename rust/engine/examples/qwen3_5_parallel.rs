@@ -5,14 +5,18 @@ use std::path::PathBuf;
 use anyhow::{ensure, Result};
 use clap::Parser;
 use cutile::core::bf16;
-use engine::runner::model::Qwen3_5ParallelEngine;
+use engine::runner::model::{Qwen3_5ParallelConfig, Qwen3_5ParallelEngine};
 
 #[derive(Parser)]
 struct Args {
     #[arg(long)]
     model_dir: PathBuf,
+    /// Total ranks in the stage, following SGLang's TP-world convention.
     #[arg(long, default_value_t = 2)]
     tp_size: usize,
+    /// Attention operator width; defaults to stage TP width.
+    #[arg(long)]
+    attention_tp_size: Option<usize>,
     /// Whole-expert ownership on the same ranks; 1 replicates expert work.
     #[arg(long, default_value_t = 1)]
     ep_size: usize,
@@ -35,15 +39,14 @@ async fn main() -> Result<()> {
         !args.input_ids.is_empty() && args.output_tokens > 0,
         "input-ids and output-tokens must be nonempty"
     );
+    let layout = Qwen3_5ParallelConfig {
+        tp_size: args.tp_size,
+        attention_tp_size: args.attention_tp_size.unwrap_or(args.tp_size),
+        ep_size: args.ep_size,
+    };
     let model = if args.simulate {
         ensure!(args.devices.len() == 1, "simulation uses one physical GPU");
-        Qwen3_5ParallelEngine::<bf16>::simulated(
-            &args.model_dir,
-            args.devices[0],
-            args.tp_size,
-            args.ep_size,
-        )
-        .await?
+        Qwen3_5ParallelEngine::<bf16>::simulated(&args.model_dir, args.devices[0], layout).await?
     } else {
         ensure!(
             args.devices.len() == args.tp_size,
@@ -51,8 +54,7 @@ async fn main() -> Result<()> {
         );
         #[cfg(feature = "nccl")]
         {
-            Qwen3_5ParallelEngine::<bf16>::nccl(&args.model_dir, &args.devices, args.ep_size)
-                .await?
+            Qwen3_5ParallelEngine::<bf16>::nccl(&args.model_dir, &args.devices, layout).await?
         }
         #[cfg(not(feature = "nccl"))]
         {
@@ -69,7 +71,7 @@ async fn main() -> Result<()> {
         let (token, logits) = model.step_with_logits(&history, &mut context).await?;
         println!(
             "{}",
-            serde_json::json!({"token":token,"tp_size":args.tp_size,"ep_size":args.ep_size,"simulation":args.simulate,"logits":logits.len()})
+            serde_json::json!({"token":token,"tp_size":args.tp_size,"ep_size":args.ep_size,"attention_tp_size":layout.attention_tp_size,"simulation":args.simulate,"logits":logits.len()})
         );
         history.push(token);
         if model.is_eos(token) {
