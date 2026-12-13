@@ -44,7 +44,7 @@ GPUs. Multi-GPU and PD experiments require the corresponding GPU allocation.
 | Week / unit | Brief content | Status |
 | --- | --- | --- |
 | 10 | [Qwen3.5-35B-A3B BF16 text engine](rust/engine/examples/qwen3_5.md), target-specific state/operators, and GPU sampling | 🚧 BF16 engine and single-GPU Runner integration implemented; GPU sampling pending |
-| 11 | Execution domains, model parallelism and replica routing | ⬜ Planned; TP/external DP, PP/EP where required |
+| 11 | Execution domains, model parallelism and replica routing | 🚧 Standalone Qwen3.5 TP correctness baseline; distributed Runner integration and EP pending |
 | 12 | Prefill/decode disaggregation and whole-state handoff | ⬜ Planned; homogeneous layout and partition shape first |
 | 13 | Official Qwen3.5-35B-A3B-FP8 execution | ⬜ Planned; block scales, dynamic activation quantization, memory/quality/performance validation |
 | 14 | Speculative decoding | ⬜ Planned; one draft/verify path with state rollback |

@@ -46,7 +46,7 @@
 //!   Session state: rotated BF16 K + BF16 V
 //! ```
 
-use std::{ffi::CString, path::Path, sync::Arc};
+use std::{collections::HashMap, ffi::CString, path::Path, sync::Arc};
 
 use crate::profiling::ScopedRange;
 
@@ -63,6 +63,7 @@ use cutile::{
 use tokenizers::Tokenizer;
 
 use super::{
+    collective::Collective,
     config::{Qwen3_5Config, Qwen3_5LayerType},
     constants::*,
     graph::{
@@ -70,6 +71,7 @@ use super::{
         GraphData, SharedMoeGraph, SharedMoeLayerGraph,
     },
     kernels,
+    parallel::{Partition, Replicas},
     state::{retained_pointer, AttentionView, Qwen3_5Context, Qwen3_5ExecutionView},
     weights::FrozenWeight,
     workspace::{Scratch, ScratchTensor, WorkspaceMetrics, WorkspacePool},
@@ -132,6 +134,9 @@ struct SharedMoeBuffers<T: DType> {
 /// Norm metadata, reductions, recurrence and diagnostic logits remain FP32.
 pub struct Qwen3_5Engine<T: DType = bf16> {
     config: Qwen3_5Config,
+    local_config: Qwen3_5Config,
+    partition: Partition,
+    collective: Option<Arc<Collective>>,
     tokenizer: Tokenizer,
     embedding: Weight<T>,
     layers: Vec<Layer<T>>,
@@ -152,10 +157,28 @@ pub struct Qwen3_5Engine<T: DType = bf16> {
 
 impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
     pub async fn load(path: &Path, policy: &Arc<dyn SchedulingPolicy>) -> Result<Self> {
+        Self::load_partition(
+            path,
+            policy,
+            Partition { size: 1, rank: 0 },
+            None,
+            &mut Replicas::default(),
+        )
+        .await
+    }
+
+    pub(super) async fn load_partition(
+        path: &Path,
+        policy: &Arc<dyn SchedulingPolicy>,
+        partition: Partition,
+        collective: Option<Arc<Collective>>,
+        replicas: &mut Replicas<T>,
+    ) -> Result<Self> {
         let loader = WeightLoader::new(path)?;
         let config: Qwen3_5Config = loader.config()?;
         config.validate()?;
-        let c = &config.text_config;
+        let local_config = partition.local_config(&config)?;
+        let c = &local_config.text_config;
         let tokenizer = loader.tokenizer()?;
         let mut weight_bytes = 0;
         async fn weight<W: WeightElement>(
@@ -164,19 +187,57 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
             shape: &[usize],
             policy: &Arc<dyn SchedulingPolicy>,
             bytes: &mut usize,
+            partition: Partition,
+            config: &super::Qwen3_5TextConfig,
+            cache: &mut HashMap<String, Weight<W>>,
         ) -> Result<Weight<W>> {
-            let host = loader.load_host::<W>(name)?;
+            let replicated = !name.contains(".linear_attn.") && !name.contains(".self_attn.");
+            if replicated {
+                if let Some(weight) = cache.get(name) {
+                    return Ok(weight.clone());
+                }
+            }
+            let host = partition.host(name, loader.load_host::<W>(name)?, config)?;
             ensure!(
                 host.shape == shape,
                 "{name}: expected {shape:?}, got {:?}",
                 host.shape
             );
             *bytes += host.data.len() * size_of::<W>();
-            Weight::from_host(host.data, shape, policy).await
+            let weight = Weight::from_host(host.data, shape, policy).await?;
+            if replicated {
+                cache.insert(name.to_owned(), weight.clone());
+            }
+            Ok(weight)
         }
         macro_rules! load {
             ($name:expr, $shape:expr) => {
-                weight(&loader, &$name, &$shape, policy, &mut weight_bytes).await?
+                weight(
+                    &loader,
+                    &$name,
+                    &$shape,
+                    policy,
+                    &mut weight_bytes,
+                    partition,
+                    &config.text_config,
+                    &mut replicas.weights,
+                )
+                .await?
+            };
+        }
+        macro_rules! norm {
+            ($name:expr, $shape:expr) => {
+                weight(
+                    &loader,
+                    &$name,
+                    &$shape,
+                    policy,
+                    &mut weight_bytes,
+                    partition,
+                    &config.text_config,
+                    &mut replicas.norms,
+                )
+                .await?
             };
         }
         let h = c.hidden_size;
@@ -190,14 +251,19 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
             [c.vocab_size, h]
         );
         let lm_head = load!("lm_head.weight", [c.vocab_size, h]);
-        let norm = load!("model.language_model.norm.weight", [h]);
+        let norm = norm!("model.language_model.norm.weight", [h]);
         let mut layers = Vec::with_capacity(c.num_hidden_layers);
         for (index, kind) in c.layer_types.iter().enumerate() {
             let p = format!("model.language_model.layers.{index}");
             let mixer = match kind {
                 Qwen3_5LayerType::LinearAttention => {
                     // Transpose the small convolution once to make channel tiles contiguous.
-                    let host = loader.load_host::<T>(&format!("{p}.linear_attn.conv1d.weight"))?;
+                    let name = format!("{p}.linear_attn.conv1d.weight");
+                    let host = partition.host(
+                        &name,
+                        loader.load_host::<T>(&name)?,
+                        &config.text_config,
+                    )?;
                     ensure!(
                         host.shape == [channels, 1, CONV_KERNEL_SIZE],
                         "invalid convolution weight shape"
@@ -213,8 +279,16 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                         .await?;
                     let a_name = format!("{p}.linear_attn.in_proj_a.weight");
                     let b_name = format!("{p}.linear_attn.in_proj_b.weight");
-                    let mut a = loader.load_host::<T>(&a_name)?;
-                    let b = loader.load_host::<T>(&b_name)?;
+                    let mut a = partition.host(
+                        &a_name,
+                        loader.load_host::<T>(&a_name)?,
+                        &config.text_config,
+                    )?;
+                    let b = partition.host(
+                        &b_name,
+                        loader.load_host::<T>(&b_name)?,
+                        &config.text_config,
+                    )?;
                     ensure!(
                         a.shape == [vh, h],
                         "{a_name}: expected [{vh}, {h}], got {:?}",
@@ -240,9 +314,9 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                             [h, vh * GDN_VALUE_HEAD_DIM]
                         ),
                         conv,
-                        a_log: load!(format!("{p}.linear_attn.A_log"), [vh]),
-                        dt: load!(format!("{p}.linear_attn.dt_bias"), [vh]),
-                        norm: load!(format!("{p}.linear_attn.norm.weight"), [GDN_VALUE_HEAD_DIM]),
+                        a_log: norm!(format!("{p}.linear_attn.A_log"), [vh]),
+                        dt: norm!(format!("{p}.linear_attn.dt_bias"), [vh]),
+                        norm: norm!(format!("{p}.linear_attn.norm.weight"), [GDN_VALUE_HEAD_DIM]),
                     })
                 }
                 Qwen3_5LayerType::FullAttention => Mixer::Attention(Attention {
@@ -262,8 +336,8 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                         format!("{p}.self_attn.o_proj.weight"),
                         [h, c.num_attention_heads * ATTENTION_HEAD_DIM]
                     ),
-                    q_norm: load!(format!("{p}.self_attn.q_norm.weight"), [ATTENTION_HEAD_DIM]),
-                    k_norm: load!(format!("{p}.self_attn.k_norm.weight"), [ATTENTION_HEAD_DIM]),
+                    q_norm: norm!(format!("{p}.self_attn.q_norm.weight"), [ATTENTION_HEAD_DIM]),
+                    k_norm: norm!(format!("{p}.self_attn.k_norm.weight"), [ATTENTION_HEAD_DIM]),
                 }),
             };
             let gu: Weight<T> = load!(
@@ -273,8 +347,8 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
             let down: Weight<T> =
                 load!(format!("{p}.mlp.experts.down_proj"), [c.num_experts, h, i]);
             layers.push(Layer {
-                input_norm: load!(format!("{p}.input_layernorm.weight"), [h]),
-                post_norm: load!(format!("{p}.post_attention_layernorm.weight"), [h]),
+                input_norm: norm!(format!("{p}.input_layernorm.weight"), [h]),
+                post_norm: norm!(format!("{p}.post_attention_layernorm.weight"), [h]),
                 mixer,
                 router: load!(format!("{p}.mlp.gate.weight"), [c.num_experts, h]),
                 gate_up: gu.reshape(&[c.num_experts * 2 * i, h])?,
@@ -314,6 +388,9 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
         Ok(Self {
             layer_ranges,
             config,
+            local_config,
+            partition,
+            collective,
             tokenizer,
             embedding,
             layers,
@@ -350,6 +427,9 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
     pub fn config(&self) -> &Qwen3_5Config {
         &self.config
     }
+    pub(super) fn execution_config(&self) -> &super::Qwen3_5TextConfig {
+        &self.local_config.text_config
+    }
     pub fn tokenizer(&self) -> &Tokenizer {
         &self.tokenizer
     }
@@ -361,7 +441,7 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
     }
 
     fn validate_max_seq_len(&self, max_seq_len: usize) -> Result<()> {
-        let c = &self.config.text_config;
+        let c = &self.local_config.text_config;
         ensure!(
             max_seq_len > 0
                 && max_seq_len <= c.max_position_embeddings
@@ -386,7 +466,7 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
             num_slots: max_seq_len,
             max_rows: 1,
             max_seq_len,
-            head_dim: self.config.text_config.num_key_value_heads * ATTENTION_HEAD_DIM,
+            head_dim: self.local_config.text_config.num_key_value_heads * ATTENTION_HEAD_DIM,
         })
     }
 
@@ -396,7 +476,7 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
         with_context(|exec| {
             value(unsafe {
                 Qwen3_5Context::allocate(
-                    &self.config.text_config,
+                    &self.local_config.text_config,
                     self.owner.clone(),
                     max_seq_len,
                     false,
@@ -438,7 +518,7 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
         let context = self.embedding.context().clone();
         let capture_stream = context.new_stream()?;
         let parallel_stream = context.new_stream()?;
-        let c = &self.config.text_config;
+        let c = &self.local_config.text_config;
         let mut buffers = with_context(|exec| {
             value(unsafe {
                 (|| -> Result<_> {
@@ -523,7 +603,7 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                 layers.push((k.clone(), v.clone()));
             }
             let cache = GraphCacheStorage { layers, table };
-            let c = &self.config.text_config;
+            let c = &self.local_config.text_config;
             ensure!(
                 cache.table.context().cu_ctx() == self.embedding.context().cu_ctx()
                     && cache.layers.iter().all(|(k, v)| k.shape() == v.shape()
@@ -676,6 +756,59 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
         self.enqueue_readback(logits, token, exec)
     }
 
+    unsafe fn mixer_projection(
+        &self,
+        scratch: &mut Scratch<T>,
+        input: &Tensor<T>,
+        weight: Weight<T>,
+        global_width: usize,
+        exec: &ExecutionContext,
+    ) -> Result<ScratchTensor<T, T>> {
+        let mut out = scratch.activation(
+            &[input.shape()[0] as usize, weight.shape()[0] as usize],
+            exec,
+        )?;
+        let bias = scratch.activation(&[1], exec)?;
+        // Select the original operator's reduction tree even when a TP slice
+        // happens to have the same width as the vectorized MoE router.
+        if T::DTYPE == bf16::DTYPE && matches!(global_width, 1 | 256) {
+            kernels::linear_vector((&mut out).partition([1, 4]), input, weight)
+                .generics(vec![
+                    T::DTYPE.to_string(),
+                    T::DTYPE.to_string(),
+                    input.shape()[1].to_string(),
+                ])
+                .execute(exec)?;
+        } else {
+            project_mma(&mut out, input, weight, &bias, exec)?;
+        }
+        Ok(out)
+    }
+
+    unsafe fn mixer_output(
+        &self,
+        scratch: &mut Scratch<T>,
+        input: &Tensor<T>,
+        weight: Weight<T>,
+        exec: &ExecutionContext,
+    ) -> Result<ScratchTensor<T, T>> {
+        let Some(collective) = &self.collective else {
+            return linear(scratch, input, weight, exec);
+        };
+        // Preserve the complete projection's BF16 rounding boundary: sum FP32
+        // partials before converting once, avoiding layer-wise rounding drift.
+        let mut partial = linear_f32(scratch, input, weight, exec)?;
+        collective.all_reduce(self.partition.rank, &mut partial, exec)?;
+        let mut out = scratch.activation(
+            &[partial.shape()[0] as usize, partial.shape()[1] as usize],
+            exec,
+        )?;
+        kernels::cast_from_f32((&mut out).partition([1, POINTWISE_COLUMNS]), &*partial)
+            .generics(vec![T::DTYPE.to_string()])
+            .execute(exec)?;
+        Ok(out)
+    }
+
     pub(super) unsafe fn compute(
         &self,
         ids: &Tensor<u32>,
@@ -692,7 +825,7 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
         if let Some(shared_moe) = graph.and_then(|data| data.shared_moe.as_ref()) {
             exec.retain(shared_moe.clone())?;
         }
-        let c = &self.config.text_config;
+        let c = &self.local_config.text_config;
         let start_pos = eager.as_ref().map_or(0, |view| view.start_pos());
         let rows = ids.shape()[0] as usize;
         let _submit = ScopedRange::new(if graph.is_none() && (start_pos == 0 || rows > 1) {
@@ -701,6 +834,7 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
             c"qwen3_5.decode.submit"
         });
         let h = c.hidden_size;
+        let global = &self.config.text_config;
         let mut attention_index = 0;
         let mut x = scratch.activation(&[rows, h], exec)?;
         {
@@ -726,7 +860,14 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                     } else {
                         None
                     };
-                    let qkv = linear(scratch, &*n, w.qkv.clone(), exec)?;
+                    let qkv = self.mixer_projection(
+                        scratch,
+                        &n,
+                        w.qkv.clone(),
+                        global.linear_num_key_heads * GDN_QK_CHANNELS_PER_HEAD
+                            + global.linear_num_value_heads * GDN_VALUE_HEAD_DIM,
+                        exec,
+                    )?;
                     let mut convolved =
                         scratch.activation(&[rows, qkv.shape()[1] as usize], exec)?;
 
@@ -757,7 +898,13 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                     let ab = linear_mma(scratch, &n, w.ab.clone(), exec)?;
                     let a = ab.slice(&[0..rows, 0..vh])?;
                     let b = ab.slice(&[0..rows, vh..2 * vh])?;
-                    let z = linear(scratch, &n, w.z.clone(), exec)?;
+                    let z = self.mixer_projection(
+                        scratch,
+                        &n,
+                        w.z.clone(),
+                        global.linear_num_value_heads * GDN_VALUE_HEAD_DIM,
+                        exec,
+                    )?;
                     let mut core = scratch.activation(&[rows, vh * GDN_VALUE_HEAD_DIM], exec)?;
 
                     {
@@ -820,7 +967,7 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                         .generics(vec![T::DTYPE.to_string(), GDN_VALUE_HEAD_DIM.to_string()])
                         .execute(exec)?;
                     }
-                    linear(
+                    self.mixer_output(
                         scratch,
                         &*gated.reshape(&[rows, vh * GDN_VALUE_HEAD_DIM])?,
                         w.out.clone(),
@@ -829,9 +976,27 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                 }
                 Mixer::Attention(w) => {
                     let _mixer = ScopedRange::new(c"qwen3_5.mixer.gqa");
-                    let qg = linear(scratch, &*n, w.q.clone(), exec)?;
-                    let raw_k = linear(scratch, &*n, w.k.clone(), exec)?;
-                    let raw_v = linear(scratch, &*n, w.v.clone(), exec)?;
+                    let qg = self.mixer_projection(
+                        scratch,
+                        &n,
+                        w.q.clone(),
+                        global.num_attention_heads * GATED_QUERY_HEAD_DIM,
+                        exec,
+                    )?;
+                    let raw_k = self.mixer_projection(
+                        scratch,
+                        &n,
+                        w.k.clone(),
+                        global.num_key_value_heads * ATTENTION_HEAD_DIM,
+                        exec,
+                    )?;
+                    let raw_v = self.mixer_projection(
+                        scratch,
+                        &n,
+                        w.v.clone(),
+                        global.num_key_value_heads * ATTENTION_HEAD_DIM,
+                        exec,
+                    )?;
                     let mut q = scratch
                         .activation(&[rows, c.num_attention_heads * ATTENTION_HEAD_DIM], exec)?;
 
@@ -988,7 +1153,7 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                         }
                         attention_index += 1;
                     }
-                    linear(scratch, &*attended, w.out.clone(), exec)?
+                    self.mixer_output(scratch, &*attended, w.out.clone(), exec)?
                 }
             };
             add(&mut residual, &*x, &*mixed, exec)?;

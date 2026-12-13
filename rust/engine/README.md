@@ -1193,3 +1193,62 @@ Commands, raw samples, hashes, frozen binaries/source, numerical checks and
 separate profiles are retained under the ignored
 `rust/profiling/qwen3_5/cuda-graph-20261108/` directory. See the
 [CUDA Graph guide](examples/qwen3_5.md#cuda-graph-decode) for scope and NVTX semantics.
+
+### Qwen3.5 tensor parallel correctness baseline
+
+`Qwen3_5ParallelEngine` coordinates one extending token history across rank-local
+Qwen3.5 workers. GQA query heads, KV heads (replicated when necessary), and
+DeltaNet value heads are partitioned at load time. DeltaNet Q/K heads are sliced
+or replicated with their value-head groups. Packed Q/K/V and a/b weights preserve
+their segment order. Each worker owns its KV and recurrent state. Output
+projections keep their partial hidden states in FP32; all-reduce completes before
+the single BF16 conversion and residual. This preserves the original operator's
+rounding boundary. Kernel selection also uses the original projection width so
+sharding does not accidentally switch a projection to the vectorized router path.
+Expert matrices, shared experts, embeddings and the LM head are replicated.
+
+Run actual TP shards on one GPU with shared read-only replicated weights and host
+all-reduce. This mode checks mathematics and state progression, not NCCL or
+multi-GPU performance:
+
+```bash
+cargo run --release --manifest-path rust/Cargo.toml -p engine \
+  --example qwen3_5_parallel -- \
+  --model-dir ../models/Qwen3.5-35B-A3B --tp-size 2 --devices 0 --simulate
+```
+
+For distinct local GPUs, enable NCCL. `cudarc` supplies the NCCL 2.25 ABI and uses
+the installed `libnccl`; no NCCL source build or generated device headers are
+needed. Rank work uses one fixed cuTile stream per GPU:
+
+```bash
+cargo run --release --manifest-path rust/Cargo.toml -p engine --features nccl \
+  --example qwen3_5_parallel -- \
+  --model-dir ../models/Qwen3.5-35B-A3B --tp-size 2 --devices 0,1
+```
+
+This entry point is a standalone correctness executor. It uses standalone
+rank-local state, not ModelRunner's pooled batching, CUDA Graph replay or a
+multi-node launch protocol. It serializes whole logical steps, waits for every
+rank's GPU completion, and publishes history only after all ranks agree. A
+cancelled context is invalid; a failed rank aborts its collective domain.
+
+The opt-in numerical test compares complete-model prefill and two cached decode
+steps against TP=2, checking every logit and the predicted token. It accepts either
+the existing tiny fixture or the real checkpoint:
+
+```bash
+QWEN35_TEST_MODEL=/absolute/path/to/checkpoint \
+  cargo test --release --offline --manifest-path rust/Cargo.toml -p engine \
+  tensor_shards_match_complete_prefill_and_cached_decode -- --ignored --nocapture
+```
+
+TP changes floating-point reduction order. The FP32 tiny-model oracle checks
+prefill and cached decode to an absolute logit tolerance of `1e-4`. BF16 validation
+checks every logit (tiny relative RMS below 2%, real-model absolute error below
+1.0) and greedy predictions for the recorded prompt. This does not guarantee
+identical generation on every prefix: the arbitrary ID prefix `[1, 7, 9, 3, 12]`
+changed greedy argmax from 3636 to 16 with relative logit RMS 4.2%. A normal counting
+prompt also showed 7.8% relative RMS despite matching the first token. These are
+reported numerical limits, not evidence of multi-GPU performance or general quality
+parity. Expert routing can amplify small BF16 differences across forty layers.

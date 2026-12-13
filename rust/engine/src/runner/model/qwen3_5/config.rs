@@ -244,7 +244,7 @@ impl Qwen3_5TextConfig {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     fn config_json() -> serde_json::Value {
@@ -286,7 +286,7 @@ mod tests {
         })
     }
 
-    fn config() -> Qwen3_5Config {
+    pub(in crate::runner::model::qwen3_5) fn config() -> Qwen3_5Config {
         serde_json::from_value(config_json()).unwrap()
     }
 

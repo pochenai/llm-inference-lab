@@ -103,15 +103,14 @@ impl<T: WeightElement + ElementType> Qwen3_5StatePool<T> {
             ));
         }
         let recurrent_bytes = engine
-            .config()
-            .text_config
+            .execution_config()
             .state_bytes::<T>(0)
             .filter(|bytes| bytes.checked_mul(config.max_rows).is_some())
             .ok_or_else(|| KVPoolError::InvalidInput("hybrid state budget overflow".into()))?;
         Ok(Arc::new(Self {
             owner: engine.owner.clone(),
             kv: NaiveKVPool::new(config, policy).await?,
-            config: engine.config().text_config.clone(),
+            config: engine.execution_config().clone(),
             recurrent_bytes,
             initialized: Arc::new(AtomicUsize::new(0)),
         }))

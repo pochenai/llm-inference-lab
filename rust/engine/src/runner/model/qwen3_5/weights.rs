@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use cuda_async::{
     device_operation::{value, DeviceOp, ExecutionContext, IntoDeviceOp, Value},
     error::DeviceError,
@@ -42,11 +42,8 @@ impl<T: DType> FrozenWeight<T> {
         self.tensor.context()
     }
     pub fn reshape(self, shape: &[usize]) -> Result<Self> {
-        let tensor = Arc::try_unwrap(self.tensor)
-            .map_err(|_| anyhow!("cannot reshape a shared frozen weight"))?;
-        Ok(Self {
-            tensor: Arc::new(tensor.reshape(shape)?),
-        })
+        let tensor = (&self.tensor).reshape(shape)?;
+        Ok(Self { tensor })
     }
 }
 impl<T: DType> Clone for FrozenWeight<T> {

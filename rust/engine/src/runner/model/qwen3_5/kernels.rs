@@ -73,6 +73,20 @@ mod ops {
     }
 
     #[cutile::entry()]
+    pub(super) fn cast_from_f32<T: ElementType>(
+        out: &mut Tensor<T, { [1, POINTWISE_COLUMNS] }>,
+        input: &Tensor<f32, { [-1, -1] }>,
+    ) {
+        let p = get_tile_block_id();
+        let value: Tile<T, { [1, POINTWISE_COLUMNS] }> = convert_tile(
+            input
+                .partition(shape![1, POINTWISE_COLUMNS])
+                .load([p.0, p.1]),
+        );
+        out.store(value);
+    }
+
+    #[cutile::entry()]
     pub(super) fn last_row<T: ElementType>(
         out: &mut Tensor<T, { [1, POINTWISE_COLUMNS] }>,
         x: &Tensor<T, { [-1, -1] }>,
