@@ -90,6 +90,14 @@ impl Collective {
         Ok(collective)
     }
 
+    pub fn check(&self) -> Result<()> {
+        let round = self.round.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(error) = &round.failure {
+            bail!("parallel domain failed: {error}");
+        }
+        Ok(())
+    }
+
     pub fn abort(&self, error: String) {
         let mut round = self.round.lock().unwrap_or_else(|error| error.into_inner());
         round.failure.get_or_insert(error);
@@ -172,6 +180,10 @@ impl Collective {
         ensure!(
             !exec.is_recording(),
             "parallel graph replay is not supported"
+        );
+        ensure!(
+            tensor.is_contiguous(),
+            "collective requires contiguous storage"
         );
         exec.retain(self.clone())?;
         KernelInputStored::retain(&&*tensor, exec)?;
@@ -288,6 +300,7 @@ mod tests {
             assert_eq!(&*collective.sum(0, vec![5.])?, &[13.]);
             received.recv()?;
             collective.abort("rank failure".into());
+            assert!(collective.check().is_err());
             worker.join().unwrap()?;
             Ok(())
         })
@@ -326,17 +339,22 @@ mod nccl_tests {
         let mut values = api::copy_host_vec_to_device(&Arc::new(vec![1f32; 128]))
             .schedule(&policy)?
             .await?;
-        // Initialize NCCL kernels and completion machinery before arming a gate.
+        let mut half = api::copy_host_vec_to_device(&Arc::new(vec![bf16::ONE; 128]))
+            .schedule(&policy)?
+            .await?;
+        // Initialize both reduction dtypes and completion machinery before a gate.
         let warm_collective = collective.clone();
         let warm = SubmittedGpuWorkWithCompletion::submit(&policy, move |exec| -> Result<_> {
             unsafe {
                 warm_collective.all_reduce(0, &mut values, exec)?;
+                warm_collective.all_reduce(0, &mut half, exec)?;
             }
-            Ok(values)
+            Ok((values, half))
         })
         .await?;
-        let mut values = warm.output?;
+        let (mut values, half) = warm.output?;
         warm.gpu_completion.await?;
+        assert_eq!(half.to_host_vec().sync_on(&stream)?, vec![bf16::ONE; 128]);
         let weak = Arc::downgrade(&collective);
         let gate = Gate::arm(&stream)?;
         let expired = gate.expired.clone();

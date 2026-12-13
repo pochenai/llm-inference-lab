@@ -13,6 +13,9 @@ struct Args {
     model_dir: PathBuf,
     #[arg(long, default_value_t = 2)]
     tp_size: usize,
+    /// Whole-expert ownership on the same ranks; 1 replicates expert work.
+    #[arg(long, default_value_t = 1)]
+    ep_size: usize,
     /// Execute all logical ranks on one GPU, using host reductions.
     #[arg(long)]
     simulate: bool,
@@ -34,8 +37,13 @@ async fn main() -> Result<()> {
     );
     let model = if args.simulate {
         ensure!(args.devices.len() == 1, "simulation uses one physical GPU");
-        Qwen3_5ParallelEngine::<bf16>::simulated(&args.model_dir, args.devices[0], args.tp_size)
-            .await?
+        Qwen3_5ParallelEngine::<bf16>::simulated(
+            &args.model_dir,
+            args.devices[0],
+            args.tp_size,
+            args.ep_size,
+        )
+        .await?
     } else {
         ensure!(
             args.devices.len() == args.tp_size,
@@ -43,7 +51,8 @@ async fn main() -> Result<()> {
         );
         #[cfg(feature = "nccl")]
         {
-            Qwen3_5ParallelEngine::<bf16>::nccl(&args.model_dir, &args.devices).await?
+            Qwen3_5ParallelEngine::<bf16>::nccl(&args.model_dir, &args.devices, args.ep_size)
+                .await?
         }
         #[cfg(not(feature = "nccl"))]
         {
@@ -60,7 +69,7 @@ async fn main() -> Result<()> {
         let (token, logits) = model.step_with_logits(&history, &mut context).await?;
         println!(
             "{}",
-            serde_json::json!({"token":token,"tp_size":args.tp_size,"simulation":args.simulate,"logits":logits.len()})
+            serde_json::json!({"token":token,"tp_size":args.tp_size,"ep_size":args.ep_size,"simulation":args.simulate,"logits":logits.len()})
         );
         history.push(token);
         if model.is_eos(token) {

@@ -23,6 +23,7 @@ use crate::runner::{
 pub(super) struct Partition {
     pub size: usize,
     pub rank: usize,
+    pub ep_size: usize,
 }
 
 impl Partition {
@@ -30,6 +31,14 @@ impl Partition {
         ensure!(
             self.size > 0 && self.rank < self.size,
             "invalid TP rank or size"
+        );
+        ensure!(
+            self.ep_size == 1 || self.ep_size == self.size,
+            "EP size must be 1 (replicated experts) or equal TP size (whole expert ownership)"
+        );
+        ensure!(
+            global.text_config.num_experts % self.ep_size == 0,
+            "EP size must divide the expert count"
         );
         let mut config = global.clone();
         let c = &mut config.text_config;
@@ -81,7 +90,9 @@ impl Partition {
         }
         let kh = c.linear_num_key_heads * c.linear_key_head_dim;
         let vh = c.linear_num_value_heads * c.linear_value_head_dim;
-        let (rows, expected_rows) = if name.ends_with("linear_attn.in_proj_qkv.weight")
+        let (rows, expected_rows) = if self.ep_size > 1 && name.contains(".mlp.experts.") {
+            (vec![self.range(c.num_experts)], c.num_experts)
+        } else if name.ends_with("linear_attn.in_proj_qkv.weight")
             || name.ends_with("linear_attn.conv1d.weight")
         {
             (
@@ -209,7 +220,12 @@ impl<T: DType + cutile::cuda_core::DeviceCopy + ElementType> Qwen3_5ParallelCont
 impl<T: WeightElement + ElementType> Qwen3_5ParallelEngine<T> {
     /// Run real attention shards on one GPU; host reduction models all-reduce.
     /// This validates model partitioning, not NCCL or multi-GPU performance.
-    pub async fn simulated(path: &Path, device: usize, tp_size: usize) -> Result<Self> {
+    pub async fn simulated(
+        path: &Path,
+        device: usize,
+        tp_size: usize,
+        ep_size: usize,
+    ) -> Result<Self> {
         ensure!(tp_size > 0, "TP size must be positive");
         ensure!(
             T::DTYPE == bf16::DTYPE || T::DTYPE == f32::DTYPE,
@@ -220,6 +236,7 @@ impl<T: WeightElement + ElementType> Qwen3_5ParallelEngine<T> {
         Partition {
             size: tp_size,
             rank: 0,
+            ep_size,
         }
         .local_config(&config)?;
         let collective = Arc::new(Collective::simulated(tp_size));
@@ -235,6 +252,7 @@ impl<T: WeightElement + ElementType> Qwen3_5ParallelEngine<T> {
                     Partition {
                         size: tp_size,
                         rank,
+                        ep_size,
                     },
                     Some(collective.clone()),
                     &mut replicas,
@@ -251,7 +269,7 @@ impl<T: WeightElement + ElementType> Qwen3_5ParallelEngine<T> {
 
     /// Use one NCCL rank per distinct GPU in this execution domain.
     #[cfg(feature = "nccl")]
-    pub async fn nccl(path: &Path, devices: &[usize]) -> Result<Self> {
+    pub async fn nccl(path: &Path, devices: &[usize], ep_size: usize) -> Result<Self> {
         ensure!(!devices.is_empty(), "provide at least one GPU");
         ensure!(
             T::DTYPE == bf16::DTYPE || T::DTYPE == f32::DTYPE,
@@ -262,6 +280,7 @@ impl<T: WeightElement + ElementType> Qwen3_5ParallelEngine<T> {
         Partition {
             size: devices.len(),
             rank: 0,
+            ep_size,
         }
         .local_config(&config)?;
         let mut policies: Vec<Arc<dyn SchedulingPolicy>> = Vec::with_capacity(devices.len());
@@ -282,6 +301,7 @@ impl<T: WeightElement + ElementType> Qwen3_5ParallelEngine<T> {
                     Partition {
                         size: devices.len(),
                         rank,
+                        ep_size,
                     },
                     Some(collective.clone()),
                     &mut Replicas::default(),
@@ -307,6 +327,8 @@ impl<T: WeightElement + ElementType> Qwen3_5ParallelEngine<T> {
     }
 
     pub async fn new_context(&self, max_seq_len: usize) -> Result<Qwen3_5ParallelContext<T>> {
+        let _admission = self.admission.lock().await;
+        self.collective.check()?;
         let mut states = Vec::with_capacity(self.ranks.len());
         for rank in &self.ranks {
             states.push(rank.new_context(max_seq_len).await?);
@@ -324,6 +346,7 @@ impl<T: WeightElement + ElementType> Qwen3_5ParallelEngine<T> {
         context: &mut Qwen3_5ParallelContext<T>,
     ) -> Result<(u32, Vec<f32>)> {
         let admission = Arc::new(self.admission.clone().lock_owned().await);
+        self.collective.check()?;
         ensure!(
             context.valid && Arc::ptr_eq(&context.owner, &self.collective),
             "invalid parallel context or owner"
@@ -391,6 +414,7 @@ impl<T: WeightElement + ElementType> Qwen3_5ParallelEngine<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cuda_async::device_operation::DeviceOp;
 
     #[test]
     fn packed_head_ranges_and_replicated_keys_match_the_real_geometry() -> Result<()> {
@@ -398,7 +422,11 @@ mod tests {
         let c = &config.text_config;
         let channels = c.linear_num_key_heads * 256 + c.linear_num_value_heads * 128;
         for rank in 0..2 {
-            let partition = Partition { size: 2, rank };
+            let partition = Partition {
+                size: 2,
+                rank,
+                ep_size: 1,
+            };
             let local = partition.local_config(&config)?;
             assert_eq!(local.text_config.linear_num_value_heads, 16);
             let host = partition.host(
@@ -421,17 +449,37 @@ mod tests {
                 .host("layer.linear_attn.in_proj_qkv.weight", bad, c)
                 .is_err());
         }
-        let first = Partition { size: 4, rank: 0 };
-        let second = Partition { size: 4, rank: 1 };
-        let third = Partition { size: 4, rank: 2 };
+        let first = Partition {
+            size: 4,
+            rank: 0,
+            ep_size: 1,
+        };
+        let second = Partition {
+            size: 4,
+            rank: 1,
+            ep_size: 1,
+        };
+        let third = Partition {
+            size: 4,
+            rank: 2,
+            ep_size: 1,
+        };
         assert_eq!(first.key_range(2, 256), second.key_range(2, 256));
         assert_ne!(first.key_range(2, 256), third.key_range(2, 256));
-        assert!(Partition { size: 3, rank: 0 }
-            .local_config(&config)
-            .is_err());
-        assert!(Partition { size: 0, rank: 0 }
-            .local_config(&config)
-            .is_err());
+        assert!(Partition {
+            size: 3,
+            rank: 0,
+            ep_size: 1
+        }
+        .local_config(&config)
+        .is_err());
+        assert!(Partition {
+            size: 0,
+            rank: 0,
+            ep_size: 1
+        }
+        .local_config(&config)
+        .is_err());
         Ok(())
     }
 
@@ -460,7 +508,7 @@ mod tests {
         }
         drop(state);
         drop(model);
-        let parallel = Qwen3_5ParallelEngine::<bf16>::simulated(&path, 0, 2).await?;
+        let parallel = Qwen3_5ParallelEngine::<bf16>::simulated(&path, 0, 2, 1).await?;
         let mut context = parallel.new_context(capacity).await?;
         for (tokens, (expected_token, expected)) in reference {
             let end = tokens.len();
@@ -513,7 +561,7 @@ mod tests {
         }
         drop(state);
         drop(model);
-        let parallel = Qwen3_5ParallelEngine::<f32>::simulated(&path, 0, 2).await?;
+        let parallel = Qwen3_5ParallelEngine::<f32>::simulated(&path, 0, 2, 1).await?;
         let mut context = parallel.new_context(16).await?;
         for (end, (expected_token, expected)) in [5, 6, 7].into_iter().zip(reference) {
             let (token, logits) = parallel
@@ -530,6 +578,178 @@ mod tests {
                 "FP32 TP partitioning differs from complete computation"
             );
             ensure!(token == expected_token, "FP32 TP prediction differs");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn expert_ownership_reuses_tp_ranks_and_preserves_whole_matrices() -> Result<()> {
+        let config = super::super::config::tests::config();
+        let partition = Partition {
+            size: 8,
+            rank: 3,
+            ep_size: 8,
+        };
+        partition.local_config(&config)?;
+        let data: Vec<_> = (0..256 * 6).collect();
+        let local = partition.host(
+            "layer.mlp.experts.gate_up_proj",
+            HostTensor {
+                data: data.clone(),
+                shape: vec![256, 2, 3],
+            },
+            &config.text_config,
+        )?;
+        assert_eq!(local.shape, [32, 2, 3]);
+        assert_eq!(local.data, data[96 * 6..128 * 6]);
+        for ep_size in [0, 2, 4, 16] {
+            assert!(Partition {
+                ep_size,
+                ..partition
+            }
+            .local_config(&config)
+            .is_err());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires QWEN35_TEST_MODEL (tiny fixture or real checkpoint)"]
+    async fn expert_shards_match_replicated_experts() -> Result<()> {
+        let _gpu = crate::runner::GPU_TEST_LOCK.lock().await;
+        let path = std::path::PathBuf::from(std::env::var("QWEN35_TEST_MODEL")?);
+        let model = Qwen3_5ParallelEngine::<bf16>::simulated(&path, 0, 2, 1).await?;
+        let mut state = model.new_context(16).await?;
+        let tokens = [1, 7, 9, 3, 12, 5, 8];
+        let mut reference = Vec::new();
+        for end in [5, 6, 7] {
+            reference.push(model.step_with_logits(&tokens[..end], &mut state).await?);
+        }
+        drop(state);
+        drop(model);
+        let parallel = Qwen3_5ParallelEngine::<bf16>::simulated(&path, 0, 2, 2).await?;
+        let mut context = parallel.new_context(16).await?;
+        assert!(parallel
+            .step_with_logits(&[u32::MAX], &mut context)
+            .await
+            .is_err());
+        assert!(context.is_valid());
+        assert_eq!(context.ready_len(), 0);
+        for (end, (expected_token, expected)) in [5, 6, 7].into_iter().zip(reference) {
+            let (token, logits) = parallel
+                .step_with_logits(&tokens[..end], &mut context)
+                .await?;
+            let max = logits
+                .iter()
+                .zip(&expected)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            eprintln!("TP2/EP2 end={end}, max absolute error versus TP2/EP1={max}, token={token}");
+            assert_eq!(token, expected_token);
+            assert_eq!(
+                logits, expected,
+                "EP ownership changed expert computation or shared-expert weighting"
+            );
+            assert!(context.is_valid());
+            assert_eq!(context.ready_len(), end);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn expert_kernels_zero_nonlocal_slots_including_an_empty_owner() -> Result<()> {
+        use cutile::{
+            api,
+            tensor::{PartitionMut, Reshape, ToHostVec},
+            tile_kernel::TileKernel,
+        };
+        let _gpu = crate::runner::GPU_TEST_LOCK.lock().await;
+        let policy = cuda_async::device_context::global_policy(0)?;
+        let ids = vec![0i32, 1, 3, 1, 3, 0, 1, 3];
+        let selected = api::copy_host_vec_to_device(&Arc::new(ids.clone()))
+            .schedule(&policy)?
+            .await?
+            .reshape(&[2, 4])?;
+        for repeat in [4, 1] {
+            let input: Vec<_> = (0..8 / repeat * 128)
+                .map(|i| bf16::from_f32((i % 7) as f32 / 16.0))
+                .collect();
+            let x = api::copy_host_vec_to_device(&Arc::new(input.clone()))
+                .schedule(&policy)?
+                .await?
+                .reshape(&[8 / repeat, 128])?;
+            for owner in 0..4 {
+                let value = bf16::from_f32((owner + 1) as f32 / 8.0);
+                let weight = Arc::new(
+                    api::copy_host_vec_to_device(&Arc::new(vec![value; 128 * 128]))
+                        .schedule(&policy)?
+                        .await?
+                        .reshape(&[128, 128])?,
+                );
+                for mma in [false, true] {
+                    let mut out = api::copy_host_vec_to_device(&Arc::new(vec![
+                        bf16::from_f32(99.0);
+                        8 * 128
+                    ]))
+                    .schedule(&policy)?
+                    .await?
+                    .reshape(&[8, 128])?;
+                    let generics = vec![
+                        bf16::DTYPE.to_string(),
+                        "128".into(),
+                        "128".into(),
+                        "4".into(),
+                    ];
+                    // SAFETY: each local weight holds one complete 128x128 expert;
+                    // IDs outside its global owner must write zeros without reading it.
+                    unsafe {
+                        if mma {
+                            super::super::kernels::expert_mma_partition(
+                                (&mut out).partition([1, 32]),
+                                &x,
+                                weight.clone(),
+                                &selected,
+                                repeat as i32,
+                                owner as i32,
+                            )
+                            .generics(generics)
+                            .schedule(&policy)?
+                            .await?;
+                        } else {
+                            super::super::kernels::expert_partition(
+                                (&mut out).partition([1, 32]),
+                                &x,
+                                weight.clone(),
+                                &selected,
+                                repeat as i32,
+                                owner as i32,
+                            )
+                            .generics(generics)
+                            .schedule(&policy)?
+                            .await?;
+                        }
+                    }
+                    let actual = out.to_host_vec().schedule(&policy)?.await?;
+                    for row in 0..8 {
+                        let expected = if ids[row] == owner as i32 {
+                            bf16::from_f32(
+                                input[row / repeat * 128..(row / repeat + 1) * 128]
+                                    .iter()
+                                    .map(|v| v.to_f32() * value.to_f32())
+                                    .sum(),
+                            )
+                        } else {
+                            bf16::ZERO
+                        };
+                        assert!(
+                            actual[row * 128..(row + 1) * 128]
+                                .iter()
+                                .all(|v| v.to_bits() == expected.to_bits()),
+                            "mma={mma}, repeat={repeat}, owner={owner}, row={row}"
+                        );
+                    }
+                }
+            }
         }
         Ok(())
     }

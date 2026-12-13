@@ -984,6 +984,40 @@ mod ops {
         ids: &Tensor<i32, { [-1, TOP] }>,
         input_repeat: i32,
     ) {
+        expert_mma_impl::<T, K, N, TOP, false>(out, x, weight, ids, input_repeat, 0);
+    }
+
+    #[cutile::entry(optimization_hints = (sm_120 = (occupancy = 2,),))]
+    pub(super) unsafe fn expert_mma_partition<
+        T: ElementType,
+        const K: i32,
+        const N: i32,
+        const TOP: i32,
+    >(
+        out: &mut Tensor<T, { [1, EXPERT_OUTPUT_COLUMNS] }>,
+        x: &Tensor<T, { [-1, K] }>,
+        weight: &Tensor<T, { [-1, K] }>,
+        ids: &Tensor<i32, { [-1, TOP] }>,
+        input_repeat: i32,
+        first_expert: i32,
+    ) {
+        expert_mma_impl::<T, K, N, TOP, true>(out, x, weight, ids, input_repeat, first_expert);
+    }
+
+    unsafe fn expert_mma_impl<
+        T: ElementType,
+        const K: i32,
+        const N: i32,
+        const TOP: i32,
+        const PARTITIONED: bool,
+    >(
+        out: &mut Tensor<T, { [1, EXPERT_OUTPUT_COLUMNS] }>,
+        x: &Tensor<T, { [-1, K] }>,
+        weight: &Tensor<T, { [-1, K] }>,
+        ids: &Tensor<i32, { [-1, TOP] }>,
+        input_repeat: i32,
+        first_expert: i32,
+    ) {
         let pid = get_tile_block_id();
         let source = pointer_to_tile(ids.as_ptr()).offset(pid.0);
         let (id, _token): (Tile<i32, { [] }>, Token) = load_ptr_tko(
@@ -996,25 +1030,33 @@ mod ops {
             Latency::<1>,
         );
         let id: i32 = tile_to_scalar(id);
-        let row = pid.0 / input_repeat;
-        let columns_per_expert: i32 = N / EXPERT_OUTPUT_COLUMNS;
-        let column = id * columns_per_expert + pid.1;
-        let mut acc: Tile<f32, { [16, EXPERT_OUTPUT_COLUMNS] }> =
-            constant(0.0f32, shape![16, EXPERT_OUTPUT_COLUMNS]);
-        for block in 0..(K / EXPERT_REDUCTION_COLUMNS) {
-            let input = x
-                .partition(shape![1, EXPERT_REDUCTION_COLUMNS])
-                .load([row, block])
-                .broadcast(shape![16, EXPERT_REDUCTION_COLUMNS]);
-            let w = weight
-                .partition(shape![EXPERT_OUTPUT_COLUMNS, EXPERT_REDUCTION_COLUMNS])
-                .load([column, block]);
-            acc = mma(input, w.transpose(), acc);
+        let id = id - first_expert;
+        if PARTITIONED == false || (id >= 0 && id < weight.shape()[0] / N) {
+            let row = pid.0 / input_repeat;
+            let columns_per_expert: i32 = N / EXPERT_OUTPUT_COLUMNS;
+            let column = id * columns_per_expert + pid.1;
+            let mut acc: Tile<f32, { [16, EXPERT_OUTPUT_COLUMNS] }> =
+                constant(0.0f32, shape![16, EXPERT_OUTPUT_COLUMNS]);
+            for block in 0..(K / EXPERT_REDUCTION_COLUMNS) {
+                let input = x
+                    .partition(shape![1, EXPERT_REDUCTION_COLUMNS])
+                    .load([row, block])
+                    .broadcast(shape![16, EXPERT_REDUCTION_COLUMNS]);
+                let w = weight
+                    .partition(shape![EXPERT_OUTPUT_COLUMNS, EXPERT_REDUCTION_COLUMNS])
+                    .load([column, block]);
+                acc = mma(input, w.transpose(), acc);
+            }
+            let zero: Tile<i32, { [] }> = constant(0i32, shape![]);
+            let result: Tile<f32, { [1, EXPERT_OUTPUT_COLUMNS] }> = extract(acc, [zero, zero]);
+            let result: Tile<T, { [1, EXPERT_OUTPUT_COLUMNS] }> = convert_tile(result);
+            out.store(result);
+        } else {
+            let zero: Tile<f32, { [1, EXPERT_OUTPUT_COLUMNS] }> =
+                constant(0.0f32, shape![1, EXPERT_OUTPUT_COLUMNS]);
+            let zero: Tile<T, { [1, EXPERT_OUTPUT_COLUMNS] }> = convert_tile(zero);
+            out.store(zero);
         }
-        let zero: Tile<i32, { [] }> = constant(0i32, shape![]);
-        let result: Tile<f32, { [1, EXPERT_OUTPUT_COLUMNS] }> = extract(acc, [zero, zero]);
-        let result: Tile<T, { [1, EXPERT_OUTPUT_COLUMNS] }> = convert_tile(result);
-        out.store(result);
     }
 
     /// SIMT fallback for storage types outside the BF16 performance path.
@@ -1025,6 +1067,40 @@ mod ops {
         weight: &Tensor<T, { [-1, K] }>,
         ids: &Tensor<i32, { [-1, TOP] }>,
         input_repeat: i32,
+    ) {
+        expert_impl::<T, K, N, TOP, false>(out, x, weight, ids, input_repeat, 0);
+    }
+
+    #[cutile::entry()]
+    pub(super) unsafe fn expert_partition<
+        T: ElementType,
+        const K: i32,
+        const N: i32,
+        const TOP: i32,
+    >(
+        out: &mut Tensor<T, { [1, EXPERT_OUTPUT_COLUMNS] }>,
+        x: &Tensor<T, { [-1, K] }>,
+        weight: &Tensor<T, { [-1, K] }>,
+        ids: &Tensor<i32, { [-1, TOP] }>,
+        input_repeat: i32,
+        first_expert: i32,
+    ) {
+        expert_impl::<T, K, N, TOP, true>(out, x, weight, ids, input_repeat, first_expert);
+    }
+
+    unsafe fn expert_impl<
+        T: ElementType,
+        const K: i32,
+        const N: i32,
+        const TOP: i32,
+        const PARTITIONED: bool,
+    >(
+        out: &mut Tensor<T, { [1, EXPERT_OUTPUT_COLUMNS] }>,
+        x: &Tensor<T, { [-1, K] }>,
+        weight: &Tensor<T, { [-1, K] }>,
+        ids: &Tensor<i32, { [-1, TOP] }>,
+        input_repeat: i32,
+        first_expert: i32,
     ) {
         let pid = get_tile_block_id();
         let base = pointer_to_tile(ids.as_ptr());
@@ -1040,68 +1116,77 @@ mod ops {
             Latency::<1>,
         );
         let id: i32 = tile_to_scalar(id.reshape(shape![]));
-        let row = pid.0 / input_repeat;
-        let columns: Tile<i32, { [EXPERT_OUTPUT_COLUMNS] }> = iota(shape![EXPERT_OUTPUT_COLUMNS]);
-        let channels: Tile<i32, { [EXPERT_REDUCTION_COLUMNS] }> =
-            iota(shape![EXPERT_REDUCTION_COLUMNS]);
-        let xbase = pointer_to_tile(x.as_ptr());
-        let xbase = xbase.reshape(shape![1]);
-        let xbase = xbase.broadcast(shape![EXPERT_REDUCTION_COLUMNS]);
-        let wbase = pointer_to_tile(weight.as_ptr());
-        let wbase = wbase.reshape(shape![1, 1]);
-        let wbase = wbase.broadcast(shape![EXPERT_OUTPUT_COLUMNS, EXPERT_REDUCTION_COLUMNS]);
-        let mut acc: Tile<f32, { [EXPERT_OUTPUT_COLUMNS] }> =
-            constant(0.0f32, shape![EXPERT_OUTPUT_COLUMNS]);
-        for block in 0..(K / EXPERT_REDUCTION_COLUMNS) {
-            let xoffset = channels
-                + (row * K + block * EXPERT_REDUCTION_COLUMNS)
-                    .broadcast(shape![EXPERT_REDUCTION_COLUMNS]);
-            let source = xbase.offset_tile(xoffset);
-            let (input, _t): (Tile<T, { [EXPERT_REDUCTION_COLUMNS] }>, Token) = load_ptr_tko(
-                source,
-                ordering::Weak,
-                None::<scope::TileBlock>,
-                None,
-                None,
-                None,
-                Latency::<1>,
-            );
-            let input: Tile<f32, { [EXPERT_REDUCTION_COLUMNS] }> = convert_tile(input);
-            let offsets = ((columns
-                + (id * N + pid.1 * EXPERT_OUTPUT_COLUMNS)
-                    .broadcast(shape![EXPERT_OUTPUT_COLUMNS]))
-                * K.broadcast(shape![EXPERT_OUTPUT_COLUMNS]))
-            .reshape(shape![EXPERT_OUTPUT_COLUMNS, 1])
-            .broadcast(shape![EXPERT_OUTPUT_COLUMNS, EXPERT_REDUCTION_COLUMNS])
-                + (channels
-                    + (block * EXPERT_REDUCTION_COLUMNS)
-                        .broadcast(shape![EXPERT_REDUCTION_COLUMNS]))
-                .reshape(shape![1, EXPERT_REDUCTION_COLUMNS])
-                .broadcast(shape![EXPERT_OUTPUT_COLUMNS, EXPERT_REDUCTION_COLUMNS]);
-            let source = wbase.offset_tile(offsets);
-            let (w, _t): (
-                Tile<T, { [EXPERT_OUTPUT_COLUMNS, EXPERT_REDUCTION_COLUMNS] }>,
-                Token,
-            ) = load_ptr_tko(
-                source,
-                ordering::Weak,
-                None::<scope::TileBlock>,
-                None,
-                None,
-                None,
-                Latency::<1>,
-            );
-            let w: Tile<f32, { [EXPERT_OUTPUT_COLUMNS, EXPERT_REDUCTION_COLUMNS] }> =
-                convert_tile(w);
-            let product = w * input
-                .reshape(shape![1, EXPERT_REDUCTION_COLUMNS])
-                .broadcast(shape![EXPERT_OUTPUT_COLUMNS, EXPERT_REDUCTION_COLUMNS]);
-            let partial: Tile<f32, { [EXPERT_OUTPUT_COLUMNS] }> = reduce_sum(product, 1);
-            acc = acc + partial;
+        let id = id - first_expert;
+        if PARTITIONED == false || (id >= 0 && id < weight.shape()[0] / N) {
+            let row = pid.0 / input_repeat;
+            let columns: Tile<i32, { [EXPERT_OUTPUT_COLUMNS] }> =
+                iota(shape![EXPERT_OUTPUT_COLUMNS]);
+            let channels: Tile<i32, { [EXPERT_REDUCTION_COLUMNS] }> =
+                iota(shape![EXPERT_REDUCTION_COLUMNS]);
+            let xbase = pointer_to_tile(x.as_ptr());
+            let xbase = xbase.reshape(shape![1]);
+            let xbase = xbase.broadcast(shape![EXPERT_REDUCTION_COLUMNS]);
+            let wbase = pointer_to_tile(weight.as_ptr());
+            let wbase = wbase.reshape(shape![1, 1]);
+            let wbase = wbase.broadcast(shape![EXPERT_OUTPUT_COLUMNS, EXPERT_REDUCTION_COLUMNS]);
+            let mut acc: Tile<f32, { [EXPERT_OUTPUT_COLUMNS] }> =
+                constant(0.0f32, shape![EXPERT_OUTPUT_COLUMNS]);
+            for block in 0..(K / EXPERT_REDUCTION_COLUMNS) {
+                let xoffset = channels
+                    + (row * K + block * EXPERT_REDUCTION_COLUMNS)
+                        .broadcast(shape![EXPERT_REDUCTION_COLUMNS]);
+                let source = xbase.offset_tile(xoffset);
+                let (input, _t): (Tile<T, { [EXPERT_REDUCTION_COLUMNS] }>, Token) = load_ptr_tko(
+                    source,
+                    ordering::Weak,
+                    None::<scope::TileBlock>,
+                    None,
+                    None,
+                    None,
+                    Latency::<1>,
+                );
+                let input: Tile<f32, { [EXPERT_REDUCTION_COLUMNS] }> = convert_tile(input);
+                let offsets = ((columns
+                    + (id * N + pid.1 * EXPERT_OUTPUT_COLUMNS)
+                        .broadcast(shape![EXPERT_OUTPUT_COLUMNS]))
+                    * K.broadcast(shape![EXPERT_OUTPUT_COLUMNS]))
+                .reshape(shape![EXPERT_OUTPUT_COLUMNS, 1])
+                .broadcast(shape![EXPERT_OUTPUT_COLUMNS, EXPERT_REDUCTION_COLUMNS])
+                    + (channels
+                        + (block * EXPERT_REDUCTION_COLUMNS)
+                            .broadcast(shape![EXPERT_REDUCTION_COLUMNS]))
+                    .reshape(shape![1, EXPERT_REDUCTION_COLUMNS])
+                    .broadcast(shape![EXPERT_OUTPUT_COLUMNS, EXPERT_REDUCTION_COLUMNS]);
+                let source = wbase.offset_tile(offsets);
+                let (w, _t): (
+                    Tile<T, { [EXPERT_OUTPUT_COLUMNS, EXPERT_REDUCTION_COLUMNS] }>,
+                    Token,
+                ) = load_ptr_tko(
+                    source,
+                    ordering::Weak,
+                    None::<scope::TileBlock>,
+                    None,
+                    None,
+                    None,
+                    Latency::<1>,
+                );
+                let w: Tile<f32, { [EXPERT_OUTPUT_COLUMNS, EXPERT_REDUCTION_COLUMNS] }> =
+                    convert_tile(w);
+                let product = w * input
+                    .reshape(shape![1, EXPERT_REDUCTION_COLUMNS])
+                    .broadcast(shape![EXPERT_OUTPUT_COLUMNS, EXPERT_REDUCTION_COLUMNS]);
+                let partial: Tile<f32, { [EXPERT_OUTPUT_COLUMNS] }> = reduce_sum(product, 1);
+                acc = acc + partial;
+            }
+            let result: Tile<T, { [1, EXPERT_OUTPUT_COLUMNS] }> =
+                convert_tile(acc.reshape(shape![1, EXPERT_OUTPUT_COLUMNS]));
+            out.store(result);
+        } else {
+            let zero: Tile<f32, { [1, EXPERT_OUTPUT_COLUMNS] }> =
+                constant(0.0f32, shape![1, EXPERT_OUTPUT_COLUMNS]);
+            let zero: Tile<T, { [1, EXPERT_OUTPUT_COLUMNS] }> = convert_tile(zero);
+            out.store(zero);
         }
-        let result: Tile<T, { [1, EXPERT_OUTPUT_COLUMNS] }> =
-            convert_tile(acc.reshape(shape![1, EXPERT_OUTPUT_COLUMNS]));
-        out.store(result);
     }
 
     #[cutile::entry()]

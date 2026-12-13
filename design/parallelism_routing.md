@@ -1,6 +1,6 @@
 # Parallel execution, routing and state handoff
 
-Status: proposed execution-domain architecture. A standalone Qwen3.5 TP
+Status: proposed execution-domain architecture. A standalone Qwen3.5 TP/EP
 correctness executor now exists; see the engine README. It does not implement the
 ModelRunner domain coordinator, distributed ingress or multi-node bootstrap below.
 This document extends [spec.md](spec.md) and
@@ -67,9 +67,10 @@ SGLang feature parity, and "planned" does not mean implemented by today's engine
   requires a supported redistribution/replication plan, not implicit internal DP.
 - **Expert Parallelism (EP)** — planned for Qwen3.5 routed experts. EP assigns
   experts across ranks already present in the stage TP group; it does not add a
-  second set of GPUs. The first supported MoE plan sets EP equal to stage TP, so
-  each expert is local to one rank and expert TP remains 1. Dense models require
-  EP=1. TP and EP CLI options are composable, not mutually exclusive.
+  second set of GPUs. EP equal to stage TP assigns each whole routed expert to
+  one rank; EP=1 explicitly replicates expert weights and computation for the
+  same logical step. Expert TP remains 1 in both supported plans. Dense models
+  require EP=1. TP and EP CLI options are composable, not mutually exclusive.
 - **Pipeline Parallelism (PP)** — planned layer partitioning and explicit
   stage/microbatch dependencies, with per-stage state ownership.
 - **Data Parallelism Attention (DPA)**, also called **Attention DP** — analyzed
@@ -412,11 +413,13 @@ Per-step fences are recorded at submission; completing step N must not wait for
 unrelated later work queued on those streams.
 
 `ParallelConfig` supplies layer/stage partitioning and TP/attention-TP/EP widths
-per stage; omitted attention TP defaults to stage TP. Expert TP is derived from
-stage width and EP, with exact divisibility required. In the first Qwen3.5 MoE
-implementation, expert TP must be 1, so EP equals the stage TP width. The CLI
-accepts `--tp-size 8 --ep-size 8` together: these describe overlapping groups on
-the same eight ranks, not sixteen GPUs. PP degree is the stage count.
+per stage; omitted attention TP defaults to stage TP. The standalone Qwen3.5
+executor supports EP=1 with replicated expert computation, or EP equal to TP with
+whole-expert ownership. Expert TP is 1; a width ratio never silently enables it.
+A later partitioned-expert plan can derive expert TP from stage width and EP,
+with exact divisibility required. The CLI accepts `--tp-size 8 --ep-size 8`
+together: these describe overlapping groups on the same eight ranks, not sixteen
+GPUs. PP degree is the stage count in the proposed domain API.
 `Placement` maps the resulting ranks to actual node/device resources; it is not
 inferred by multiplying every operator's width. This keeps future supported
 non-uniform stage layouts expressible without an internal DP scheduler.
@@ -425,8 +428,9 @@ Validation requires:
 
 - PP ranges cover required layers exactly once; PP edges define activation flow.
   For uniform stages, physical GPU count is PP stages times ranks/stage. With
-  no MoE DP, stage width is EP width times expert-TP width; that factorization
-  describes memberships within the stage and never multiplies stage width by
+  no MoE DP or expert replication, stage width is EP width times expert-TP width.
+  That factorization describes memberships within the stage and never multiplies
+  stage width by
   TP again. Attention grouping is another view of those ranks, not another
   GPU-count multiplier.
 - Attention head/KV/state and expert partitions match model dimensions. Replication

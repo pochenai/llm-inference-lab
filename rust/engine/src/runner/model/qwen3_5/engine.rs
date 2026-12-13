@@ -160,7 +160,11 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
         Self::load_partition(
             path,
             policy,
-            Partition { size: 1, rank: 0 },
+            Partition {
+                size: 1,
+                rank: 0,
+                ep_size: 1,
+            },
             None,
             &mut Replicas::default(),
         )
@@ -191,7 +195,9 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
             config: &super::Qwen3_5TextConfig,
             cache: &mut HashMap<String, Weight<W>>,
         ) -> Result<Weight<W>> {
-            let replicated = !name.contains(".linear_attn.") && !name.contains(".self_attn.");
+            let replicated = !name.contains(".linear_attn.")
+                && !name.contains(".self_attn.")
+                && !(partition.ep_size > 1 && name.contains(".mlp.experts."));
             if replicated {
                 if let Some(weight) = cache.get(name) {
                     return Ok(weight.clone());
@@ -243,6 +249,7 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
         let h = c.hidden_size;
         let i = c.moe_intermediate_size;
         let sh = c.shared_expert_intermediate_size;
+        let local_experts = c.num_experts / partition.ep_size;
         let kh = c.linear_num_key_heads;
         let vh = c.linear_num_value_heads;
         let channels = kh * GDN_QK_CHANNELS_PER_HEAD + vh * GDN_VALUE_HEAD_DIM;
@@ -342,17 +349,17 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
             };
             let gu: Weight<T> = load!(
                 format!("{p}.mlp.experts.gate_up_proj"),
-                [c.num_experts, 2 * i, h]
+                [local_experts, 2 * i, h]
             );
             let down: Weight<T> =
-                load!(format!("{p}.mlp.experts.down_proj"), [c.num_experts, h, i]);
+                load!(format!("{p}.mlp.experts.down_proj"), [local_experts, h, i]);
             layers.push(Layer {
                 input_norm: norm!(format!("{p}.input_layernorm.weight"), [h]),
                 post_norm: norm!(format!("{p}.post_attention_layernorm.weight"), [h]),
                 mixer,
                 router: load!(format!("{p}.mlp.gate.weight"), [c.num_experts, h]),
-                gate_up: gu.reshape(&[c.num_experts * 2 * i, h])?,
-                down: down.reshape(&[c.num_experts * h, i])?,
+                gate_up: gu.reshape(&[local_experts * 2 * i, h])?,
+                down: down.reshape(&[local_experts * h, i])?,
                 shared_gate: load!(format!("{p}.mlp.shared_expert.gate_proj.weight"), [sh, h]),
                 shared_up: load!(format!("{p}.mlp.shared_expert.up_proj.weight"), [sh, h]),
                 shared_down: load!(format!("{p}.mlp.shared_expert.down_proj.weight"), [h, sh]),
@@ -754,6 +761,12 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
         };
         let (logits, token) = self.compute(&ids, &mut scratch, Execution::Eager(state), exec)?;
         self.enqueue_readback(logits, token, exec)
+    }
+
+    fn expert_offset(&self) -> Option<usize> {
+        (self.partition.ep_size > 1).then_some(
+            self.partition.rank * self.config.text_config.num_experts / self.partition.ep_size,
+        )
     }
 
     unsafe fn mixer_projection(
@@ -1225,7 +1238,15 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                     let mut gu = scratch.activation(&[rows * top, 2 * i], exec)?;
                     {
                         let _range = ScopedRange::new(c"qwen3_5.moe.expert.gate_up");
-                        expert_project(&mut gu, &n, layer.gate_up.clone(), &selected, top, exec)?;
+                        expert_project(
+                            &mut gu,
+                            &n,
+                            layer.gate_up.clone(),
+                            &selected,
+                            top,
+                            self.expert_offset(),
+                            exec,
+                        )?;
                     }
                     let mut activated = scratch.activation(&[rows * top, i], exec)?;
                     {
@@ -1246,6 +1267,7 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                             layer.down.clone(),
                             &selected,
                             1,
+                            self.expert_offset(),
                             exec,
                         )?;
                     }
@@ -1267,8 +1289,17 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                 Ok(())
             };
             start_shared?;
-            let (routed, scores) = routed_result?;
+            let (mut routed, scores) = routed_result?;
             join_shared?;
+            if self.partition.ep_size > 1 {
+                // Exactly one owner contributes each selected expert slot. The
+                // shared expert remains replicated and is added after this sum.
+                self.collective.as_ref().unwrap().all_reduce(
+                    self.partition.rank,
+                    &mut routed,
+                    exec,
+                )?;
+            }
             let shared_scratch = if shared_layer.is_none() {
                 Some((|| -> Result<_> {
                     let _range = ScopedRange::new(c"qwen3_5.moe.shared");
@@ -1392,6 +1423,7 @@ unsafe fn expert_project<T: DType>(
     weight: Weight<T>,
     selected: &Tensor<i32>,
     input_repeat: usize,
+    first_expert: Option<usize>,
     exec: &ExecutionContext,
 ) -> Result<()> {
     let generics = vec![
@@ -1400,26 +1432,25 @@ unsafe fn expert_project<T: DType>(
         out.shape()[1].to_string(),
         selected.shape()[1].to_string(),
     ];
-    if T::DTYPE == bf16::DTYPE {
-        kernels::expert_mma(
-            out.partition([1, EXPERT_OUTPUT_COLUMNS]),
-            x,
-            weight,
-            selected,
-            input_repeat as i32,
-        )
-        .generics(generics)
-        .execute(exec)?;
-    } else {
-        kernels::expert(
-            out.partition([1, EXPERT_OUTPUT_COLUMNS]),
-            x,
-            weight,
-            selected,
-            input_repeat as i32,
-        )
-        .generics(generics)
-        .execute(exec)?;
+    macro_rules! project {
+        ($kernel:ident $(, $offset:expr)?) => {
+            kernels::$kernel(out.partition([1, EXPERT_OUTPUT_COLUMNS]), x, weight, selected, input_repeat as i32 $(, $offset as i32)?)
+                .generics(generics).execute(exec)?
+        };
+    }
+    match (T::DTYPE == bf16::DTYPE, first_expert) {
+        (true, None) => {
+            project!(expert_mma);
+        }
+        (true, Some(offset)) => {
+            project!(expert_mma_partition, offset);
+        }
+        (false, None) => {
+            project!(expert);
+        }
+        (false, Some(offset)) => {
+            project!(expert_partition, offset);
+        }
     }
     Ok(())
 }

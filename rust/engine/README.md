@@ -1194,7 +1194,7 @@ separate profiles are retained under the ignored
 `rust/profiling/qwen3_5/cuda-graph-20261108/` directory. See the
 [CUDA Graph guide](examples/qwen3_5.md#cuda-graph-decode) for scope and NVTX semantics.
 
-### Qwen3.5 tensor parallel correctness baseline
+### Qwen3.5 tensor and expert parallel correctness baseline
 
 `Qwen3_5ParallelEngine` coordinates one extending token history across rank-local
 Qwen3.5 workers. GQA query heads, KV heads (replicated when necessary), and
@@ -1205,7 +1205,12 @@ projections keep their partial hidden states in FP32; all-reduce completes befor
 the single BF16 conversion and residual. This preserves the original operator's
 rounding boundary. Kernel selection also uses the original projection width so
 sharding does not accidentally switch a projection to the vectorized router path.
-Expert matrices, shared experts, embeddings and the LM head are replicated.
+With EP=1, expert matrices and computation are replicated across TP ranks. With
+EP equal to TP, each rank loads a contiguous group of complete routed experts;
+expert MLP matrices are never tensor-sharded. Shared experts, embeddings and the
+LM head remain replicated. Routed expert slots are summed before the shared
+expert is added, so shared contributions are counted once. All ranks participate
+in that sum even if none of the selected experts is local.
 
 Run actual TP shards on one GPU with shared read-only replicated weights and host
 all-reduce. This mode checks mathematics and state progression, not NCCL or
@@ -1214,7 +1219,7 @@ multi-GPU performance:
 ```bash
 cargo run --release --manifest-path rust/Cargo.toml -p engine \
   --example qwen3_5_parallel -- \
-  --model-dir ../models/Qwen3.5-35B-A3B --tp-size 2 --devices 0 --simulate
+  --model-dir ../models/Qwen3.5-35B-A3B --tp-size 2 --ep-size 2 --devices 0 --simulate
 ```
 
 For distinct local GPUs, enable NCCL. `cudarc` supplies the NCCL 2.25 ABI and uses
@@ -1224,7 +1229,7 @@ needed. Rank work uses one fixed cuTile stream per GPU:
 ```bash
 cargo run --release --manifest-path rust/Cargo.toml -p engine --features nccl \
   --example qwen3_5_parallel -- \
-  --model-dir ../models/Qwen3.5-35B-A3B --tp-size 2 --devices 0,1
+  --model-dir ../models/Qwen3.5-35B-A3B --tp-size 2 --ep-size 2 --devices 0,1
 ```
 
 This entry point is a standalone correctness executor. It uses standalone
@@ -1252,3 +1257,35 @@ changed greedy argmax from 3636 to 16 with relative logit RMS 4.2%. A normal cou
 prompt also showed 7.8% relative RMS despite matching the first token. These are
 reported numerical limits, not evidence of multi-GPU performance or general quality
 parity. Expert routing can amplify small BF16 differences across forty layers.
+
+`--tp-size 2 --ep-size 2` uses two physical GPUs (or two logical ranks on the one
+simulation GPU). EP does not multiply the GPU allocation. The only supported EP
+widths are 1 and TP size; other combinations fail before loading weights. EP=1
+is useful for isolating TP correctness but keeps every routed expert on each GPU.
+
+The EP baseline retains selected-token slots on all ranks. Non-owner slots write
+zero and the owner computes its complete expert. It uses all-reduce for combine,
+without a compact all-to-all dispatcher or DeepEP. This is a correctness baseline;
+communication and zero-slot overhead have not been optimized.
+
+```bash
+QWEN35_TEST_MODEL=/absolute/path/to/checkpoint \
+  cargo test --release --offline --manifest-path rust/Cargo.toml -p engine \
+  expert_shards_match_replicated_experts -- --ignored --nocapture
+```
+
+Validation on the single RTX 6000D (2026-12-13):
+
+- All 32 Qwen3.5 tests passed with `--features nccl`: 24 ordinary tests and all
+  eight opt-in tests using the existing tiny fixture and independent reference.
+- The tiny FP32 TP=2 oracle's maximum absolute logit error was `5.37e-7` across
+  prefill and two decode steps.
+- Actual Qwen3.5-35B-A3B TP=2 counting-prompt predictions matched single-GPU
+  execution for 24-token prefill and two decode steps (`16, 11, 220`). Maximum
+  absolute logit errors were `0.7504, 0.4614, 0.3867`; these are sample checks,
+  not a general generation-quality or bitwise-parity guarantee.
+- Actual Qwen3.5-35B-A3B TP=2/EP=2 matched TP=2/EP=1 on every logit for five-token
+  prefill and two cached decode steps: maximum absolute difference `0`.
+- Native NCCL tests covered one-rank FP32/BF16 reductions and gated communicator
+  lifetime. Two-GPU communication and multi-node execution remain unvalidated;
+  multi-node bootstrap and distributed Runner integration are not implemented.
