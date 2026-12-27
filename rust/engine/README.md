@@ -1555,3 +1555,35 @@ live contexts/pools; it is not the memory budget for long inputs, large batches,
 Graph mode, or a physical multi-GPU layout. Sampling can miss brief peaks.
 Commands, raw tests, phase markers and memory CSV are retained under the ignored
 `rust/engine/artifacts/state-snapshot-20261227/` directory.
+
+### State transfer boundary and Mooncake TE
+
+`runner::transfer` defines the replaceable PD transport boundary without leaking
+backend handles into model snapshots or Runner scheduling:
+
+- `OwnedHostBuffer`, `TransferRegion`, `LocalRegions`, `TransferBlock`,
+  `TransferManifest` (validates bounds and rejects overlapping destination writes),
+  opaque versioned `ReceiveDescriptor`, and explicit `TransferEvent`s separating
+  `DestinationReady` from `SourceDrained` / `DestinationDrained` and undrained
+  `Failed` quarantine.
+- `TransferBackend` + bounded `TransferRuntime` (`max_active_transfers`,
+  `max_registered_bytes`, lease retention until explicit drain/ready consumption).
+- `ControlledTransferHub` / `ControlledTransferBackend`: deterministic in-process
+  test double for delayed completion, independent source drain, abort, and
+  fault-injection tests (not a production transport).
+- `MooncakeTransferBackend` (gated behind the optional `mooncake` Cargo feature):
+  native Mooncake Transfer Engine (`v0.3.14`) adapter loading `libtransfer_engine.so`
+  dynamically via `libloading` against the official `transfer_engine_c.h` C ABI
+  (`P2PHANDSHAKE` + `"tcp"` host-memory transfers). When `--features mooncake` is
+  enabled, `build.rs` warns if the library is missing and optionally invokes
+  `scripts/build_mooncake.sh` when `MOONCAKE_AUTO_BUILD=1` is set.
+
+Offline builds and default tests do not require Mooncake. To build the native
+shared library locally (gitignored under `rust/engine/.deps/mooncake/`) and run
+the two-process Mooncake TCP transfer test:
+
+```bash
+./rust/engine/scripts/build_mooncake.sh
+cargo test --release --offline --manifest-path rust/Cargo.toml -p engine \
+  --features nccl,mooncake mooncake_two_process_tcp_real_buffer_transfer -- --ignored --nocapture
+```

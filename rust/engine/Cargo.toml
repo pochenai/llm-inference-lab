@@ -29,10 +29,12 @@ serde_json = "1"
 metrics = "0.24"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 nvtx-sys = { version = "2", default-features = false }
+libloading = { version = "0.8.9", optional = true }
 cudarc = { version = "0.19.10", default-features = false, features = ["cuda-13020", "nccl-02025", "fallback-dynamic-loading"], optional = true }
 
 [features]
 nccl = ["dep:cudarc"]
+mooncake = ["dep:libloading"]
 
 [dev-dependencies]
 metrics-util = { version = "0.20", default-features = false, features = [

@@ -3,6 +3,7 @@ pub mod loader;
 pub mod model;
 pub mod model_runner;
 mod prefix_cache;
+pub mod transfer;
 mod upload;
 
 pub use prefix_cache::PrefixCacheConfig;

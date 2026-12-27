@@ -13,7 +13,19 @@ pub struct DestinationId(pub u64);
 /// Identical text under different weights, LoRA adapters or position encodings may
 /// produce different KV. All endpoints in one namespace must agree on these semantics.
 /// Use CacheNamespace(0) for the current single-model setup; this is not a request/session ID.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub struct CacheNamespace(pub u64);
 
 #[derive(Clone, Copy, Debug)]
