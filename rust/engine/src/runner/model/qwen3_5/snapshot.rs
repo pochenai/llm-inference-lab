@@ -159,12 +159,6 @@ impl Qwen3_5Snapshot {
         Ok(())
     }
 
-    pub(super) fn assemble<T: WeightElement + cutile::core::ElementType>(
-        ranks: &[Arc<Self>],
-    ) -> Result<Arc<Self>> {
-        mapping::assemble::<T>(ranks)
-    }
-
     pub(super) fn validate_canonical<T: WeightElement + cutile::core::ElementType>(
         &self,
         engine: &Qwen3_5Engine<T>,
@@ -172,7 +166,7 @@ impl Qwen3_5Snapshot {
         max_seq_len: usize,
     ) -> Result<()> {
         engine.kv_pool_config(max_seq_len)?;
-        self.validate_layout::<T>(engine.config(), mapping::WHOLE, namespace, max_seq_len)
+        self.validate_layout::<T>(engine.config(), Self::WHOLE, namespace, max_seq_len)
     }
 
     fn for_partition<T: WeightElement + cutile::core::ElementType>(
@@ -182,10 +176,10 @@ impl Qwen3_5Snapshot {
         max_seq_len: usize,
     ) -> Result<Arc<Self>> {
         self.validate_canonical(engine, namespace, max_seq_len)?;
-        if engine.partition == mapping::WHOLE {
+        if engine.partition == Self::WHOLE {
             return Ok(self.clone());
         }
-        mapping::split::<T>(self, engine.partition)
+        self.split::<T>(engine.partition)
     }
 }
 

@@ -1,5 +1,9 @@
 # Qwen3.5 BF16 performance iterations
 
+For the active PD task, current validation, direct-transfer handoff status and the
+user's review/manual-commit workflow, read [w11.md](../docs/w11.md) first.
+The performance checkpoints below are retained as historical context.
+
 ## Current checkpoint — 2026-12-13 (Asia/Shanghai)
 
 The new RTX 6000D host is available. Shared/routed MoE CUDA Graph overlap is

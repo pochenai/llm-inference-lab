@@ -29,7 +29,7 @@ pub struct Qwen3_5ParallelConfig {
 }
 
 impl Qwen3_5ParallelConfig {
-    fn partition(self, rank: usize) -> Partition {
+    pub(super) fn partition(self, rank: usize) -> Partition {
         Partition {
             size: self.tp_size,
             attention_size: self.attention_tp_size,
@@ -295,6 +295,9 @@ pub struct Qwen3_5ParallelEngine<T: DType = bf16> {
 pub struct Qwen3_5ParallelContext<T: DType = bf16> {
     pub(super) states: Vec<Qwen3_5Context<T>>,
     pub(super) owner: Arc<Collective>,
+    /// Per-request domain-wide validity guard (mirrors `Qwen3_5Context::valid` across ranks).
+    /// Cleared during in-flight parallel steps, exports, or direct copies and restored only on
+    /// full completion; cancellation leaves this `false` without blocking other requests.
     pub(super) valid: bool,
 }
 

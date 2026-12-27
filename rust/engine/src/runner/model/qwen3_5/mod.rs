@@ -1,6 +1,7 @@
 mod collective;
 mod config;
 mod constants;
+mod direct_state;
 mod engine;
 mod graph;
 mod kernels;
@@ -11,6 +12,9 @@ mod parallel_snapshot;
 mod pool;
 mod snapshot;
 mod state;
+mod state_copy_kernels;
+mod state_copy_plan;
+mod state_layout;
 mod weights;
 mod workspace;
 
@@ -25,6 +29,7 @@ pub use parallel_pool::{Qwen3_5ParallelSessionState, Qwen3_5ParallelStatePool};
 pub use pool::{Qwen3_5PrefixState, Qwen3_5SessionState, Qwen3_5StatePool};
 pub use snapshot::Qwen3_5Snapshot;
 pub use state::{Qwen3_5Context, Qwen3_5ExecutionView};
+pub use state_copy_plan::{Qwen3_5StateComponent, Qwen3_5StateCopyBlock, Qwen3_5StateCopyPlan};
 pub use workspace::WorkspaceMetrics as Qwen3_5WorkspaceMetrics;
 
 #[cfg(test)]

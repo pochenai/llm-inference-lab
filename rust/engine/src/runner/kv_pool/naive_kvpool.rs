@@ -265,7 +265,34 @@ pub struct NaiveWriteView<'a, T: DType = f32> {
     exec: &'a ExecutionContext,
 }
 
+/// Owned addressing plus the row/slot lease, without copying KV values or slots.
+pub(in crate::runner) struct KVTransferParts<T: DType> {
+    pub k: Arc<Tensor<T>>,
+    pub v: Arc<Tensor<T>>,
+    pub table: Arc<Tensor<i32>>,
+    pub table_offset: usize,
+    pub tokens: usize,
+    pub lease: Arc<dyn Send + Sync>,
+}
+
+impl<T: DType> LayerStorage<'_, T> {
+    fn transfer_parts(self) -> KVTransferParts<T> {
+        KVTransferParts {
+            k: self.k.clone(),
+            v: self.v.clone(),
+            table: self.slot_table.clone(),
+            table_offset: self.row * self.slot_table.shape()[1] as usize + self.positions.start,
+            tokens: self.positions.len(),
+            lease: self.lease,
+        }
+    }
+}
+
 impl<T: DType> NaiveReadView<'_, T> {
+    /// Caller freezes this request before retaining these read regions in a transfer.
+    pub(in crate::runner) fn into_transfer_parts(self) -> KVTransferParts<T> {
+        self.inner.transfer_parts()
+    }
     pub fn k_ptr(&self) -> *const T {
         self.inner.k.device_pointer().cu_deviceptr() as *const T
     }
@@ -304,6 +331,10 @@ impl<T: DType> NaiveReadView<'_, T> {
 }
 
 impl<T: DType> NaiveWriteView<'_, T> {
+    /// Escaping write authority is only for an exclusive, unpublished import.
+    pub(in crate::runner) fn into_transfer_parts(self) -> KVTransferParts<T> {
+        self.inner.transfer_parts()
+    }
     pub fn k_mut_ptr(&self) -> DevicePointer<T> {
         self.inner.k.device_pointer()
     }

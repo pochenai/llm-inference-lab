@@ -44,6 +44,12 @@ pub struct Qwen3_5Context<T: DType = bf16> {
     pub(super) history: Vec<u32>,
     pub(super) pending: Option<Vec<u32>>,
     pub(super) max_seq_len: usize,
+    /// Per-request logical freeze/validity guard (never freezes the engine or other requests).
+    /// Set to `false` while a forward, export, copy, or destination import is in flight, and
+    /// restored to `true` only after GPU completion succeeds. Because DeltaNet conv/recurrent
+    /// tensors are updated in place across token steps, cancellation or failure leaves this
+    /// `false` so callers cannot mutate state that an in-flight GPU op may still read or have
+    /// partially overwritten; physical buffers/slots remain protected separately by GPU leases.
     pub(super) valid: bool,
 }
 

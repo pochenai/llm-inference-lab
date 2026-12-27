@@ -1449,6 +1449,17 @@ the ignored `rust/engine/artifacts/regression-20261227/` directory.
 
 ### Qwen3.5 complete state snapshots
 
+Current PD progress, Step 1b direct shard block planning/local D2D validation, and
+the review/manual commit workflow are recorded in [w11.md](../docs/w11.md).
+
+In addition to the canonical CPU snapshot APIs below, `Qwen3_5StateCopyPlan`
+computes metadata-only source-to-destination head-intersection copy blocks
+(electing the lowest covering source rank for replicated heads), and
+`Qwen3_5ParallelEngine::copy_state_from` / `copy_pooled_state_from` execute those
+blocks directly on a single GPU via a cutile word-copy kernel without building a
+canonical host tensor. Pooled KV regions bind owned pool buffers, per-row slot
+tables and row/slot leases without exporting source SlotIds into the destination.
+
 `Qwen3_5Engine` and `Qwen3_5ParallelEngine` expose `export_state`/`import_state`
 for standalone contexts and `export_pooled_state`/`import_pooled_state` for Runner
 pool contexts. They use the same immutable `Arc<Qwen3_5Snapshot>` host object.
