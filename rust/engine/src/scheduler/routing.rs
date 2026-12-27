@@ -28,10 +28,40 @@ pub struct DestinationId(pub u64);
 )]
 pub struct CacheNamespace(pub u64);
 
+/// Execution role advertised by a routed destination.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub enum WorkerRole {
+    /// Local prefill + decode + persistent sessions (default).
+    #[default]
+    Unified,
+    /// Stateless prompt prefill + asynchronous state handoff to a paired Decode worker.
+    Prefill,
+    /// Decode-only worker; serves imported PD state and never accepts direct client ingress.
+    Decode,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Destination {
     pub id: DestinationId,
     pub namespace: CacheNamespace,
+    pub role: WorkerRole,
+}
+
+impl Destination {
+    pub fn new(id: DestinationId, namespace: CacheNamespace) -> Self {
+        Self {
+            id,
+            namespace,
+            role: WorkerRole::Unified,
+        }
+    }
+
+    pub fn with_role(mut self, role: WorkerRole) -> Self {
+        self.role = role;
+        self
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -100,6 +130,7 @@ pub(super) struct AccessState {
 
 struct DestinationState {
     namespace: CacheNamespace,
+    role: WorkerRole,
     available: bool,
 }
 
@@ -128,6 +159,7 @@ impl RoutingState {
                     destination.id,
                     DestinationState {
                         namespace: destination.namespace,
+                        role: destination.role,
                         available: true,
                     },
                 )
@@ -138,9 +170,12 @@ impl RoutingState {
                 ));
             }
         }
-        if !states.values().any(|s| s.namespace == config.namespace) {
+        if !states
+            .values()
+            .any(|s| s.namespace == config.namespace && s.role != WorkerRole::Decode)
+        {
             return Err(EngineError::InvalidInput(
-                "no destination in Scheduler namespace".into(),
+                "no ingress-capable destination in Scheduler namespace".into(),
             ));
         }
         Ok(Self {
@@ -160,7 +195,7 @@ impl RoutingState {
             .session_routes
             .get(&session)
             .ok_or(EngineError::SessionLost(session))?;
-        self.available(destination)
+        self.available_for_session(destination)
             .then_some(destination)
             .ok_or(EngineError::ChannelClosed)
     }
@@ -173,14 +208,55 @@ impl RoutingState {
     }
 
     fn multiple_destinations(&self) -> bool {
-        self.available_destinations().take(2).count() == 2
+        self.available_stateless_destinations().take(2).count() == 2
     }
 
-    pub(super) fn available_destinations(&self) -> impl Iterator<Item = DestinationId> + '_ {
+    fn any_prefill_available(&self) -> bool {
+        self.destinations.values().any(|s| {
+            s.available && s.namespace == self.config.namespace && s.role == WorkerRole::Prefill
+        })
+    }
+
+    pub(super) fn has_unified_destination(&self) -> bool {
         self.destinations
-            .keys()
-            .copied()
-            .filter(|&destination| self.available(destination))
+            .values()
+            .any(|s| s.namespace == self.config.namespace && s.role == WorkerRole::Unified)
+    }
+
+    /// Destinations eligible for stateless full-input requests. When Prefill (PD)
+    /// destinations are available in this namespace, stateless traffic prefers them
+    /// while persistent sessions remain on Unified owners.
+    pub(super) fn available_stateless_destinations(
+        &self,
+    ) -> impl Iterator<Item = DestinationId> + '_ {
+        let target_role = if self.any_prefill_available() {
+            WorkerRole::Prefill
+        } else {
+            WorkerRole::Unified
+        };
+        self.destinations
+            .iter()
+            .filter(move |(_, s)| {
+                s.available && s.namespace == self.config.namespace && s.role == target_role
+            })
+            .map(|(&id, _)| id)
+    }
+
+    /// Destinations eligible for persistent sessions (`OpenSession` and session turns).
+    pub(super) fn available_session_destinations(
+        &self,
+    ) -> impl Iterator<Item = DestinationId> + '_ {
+        self.destinations
+            .iter()
+            .filter(|(_, s)| {
+                s.available && s.namespace == self.config.namespace && s.role == WorkerRole::Unified
+            })
+            .map(|(&id, _)| id)
+    }
+
+    #[cfg(test)]
+    pub(super) fn available_destinations(&self) -> impl Iterator<Item = DestinationId> + '_ {
+        self.available_stateless_destinations()
     }
 
     fn prefix<'a>(&self, input: &'a str) -> &'a [u8] {
@@ -230,14 +306,16 @@ impl RoutingState {
         }
     }
 
-    pub(super) fn available(&self, destination: DestinationId) -> bool {
-        self.destinations
-            .get(&destination)
-            .is_some_and(|s| s.available && s.namespace == self.config.namespace)
+    pub(super) fn available_for_session(&self, destination: DestinationId) -> bool {
+        self.destinations.get(&destination).is_some_and(|s| {
+            s.available && s.namespace == self.config.namespace && s.role == WorkerRole::Unified
+        })
     }
 
     pub(super) fn any_available(&self) -> bool {
-        self.destinations.keys().any(|&id| self.available(id))
+        self.destinations.values().any(|s| {
+            s.available && s.namespace == self.config.namespace && s.role != WorkerRole::Decode
+        })
     }
 
     pub(super) fn disconnected(&mut self, destination: DestinationId) {
@@ -255,7 +333,7 @@ impl RoutingState {
         session: SessionId,
         destination: DestinationId,
     ) -> Result<(), EngineError> {
-        if !self.available(destination) {
+        if !self.available_for_session(destination) {
             return Err(EngineError::ChannelClosed);
         }
         self.session_routes.insert(session, destination);
@@ -278,18 +356,9 @@ mod tests {
     fn state(config: RoutingConfig) -> RoutingState {
         RoutingState::new(
             &[
-                Destination {
-                    id: DestinationId(1),
-                    namespace: CacheNamespace(0),
-                },
-                Destination {
-                    id: DestinationId(2),
-                    namespace: CacheNamespace(0),
-                },
-                Destination {
-                    id: DestinationId(3),
-                    namespace: CacheNamespace(1),
-                },
+                Destination::new(DestinationId(1), CacheNamespace(0)),
+                Destination::new(DestinationId(2), CacheNamespace(0)),
+                Destination::new(DestinationId(3), CacheNamespace(1)),
             ],
             config,
         )
@@ -344,10 +413,7 @@ mod tests {
     #[test]
     fn caps_utf8_bytes_and_isolates_namespace_and_sessions() {
         assert!(RoutingState::new(
-            &[Destination {
-                id: DestinationId(1),
-                namespace: CacheNamespace(0)
-            }],
+            &[Destination::new(DestinationId(1), CacheNamespace(0))],
             RoutingConfig {
                 max_prefix_bytes: NonZeroUsize::new(MAX_KEY_BYTES + 1).unwrap(),
                 ..Default::default()
@@ -408,14 +474,8 @@ mod tests {
     fn singleton_namespace_never_allocates_prefix_hints() {
         let mut state = RoutingState::new(
             &[
-                Destination {
-                    id: DestinationId(1),
-                    namespace: CacheNamespace(0),
-                },
-                Destination {
-                    id: DestinationId(2),
-                    namespace: CacheNamespace(1),
-                },
+                Destination::new(DestinationId(1), CacheNamespace(0)),
+                Destination::new(DestinationId(2), CacheNamespace(1)),
             ],
             RoutingConfig::default(),
         )
@@ -458,5 +518,45 @@ mod tests {
         ));
         state.disconnected(DestinationId(2));
         assert_eq!(state.index_bytes(), 0);
+    }
+
+    #[test]
+    fn worker_roles_isolate_sessions_to_unified_and_reject_decode_only_ingress() {
+        // Decode-only namespace has no ingress-capable destination.
+        assert!(RoutingState::new(
+            &[Destination::new(DestinationId(1), CacheNamespace(0)).with_role(WorkerRole::Decode)],
+            RoutingConfig::default(),
+        )
+        .is_err());
+
+        // Mixed Prefill + Unified routes stateless to Prefill and sessions strictly to Unified.
+        let mut state = RoutingState::new(
+            &[
+                Destination::new(DestinationId(1), CacheNamespace(0))
+                    .with_role(WorkerRole::Prefill),
+                Destination::new(DestinationId(2), CacheNamespace(0))
+                    .with_role(WorkerRole::Prefill),
+                Destination::new(DestinationId(3), CacheNamespace(0))
+                    .with_role(WorkerRole::Unified),
+                Destination::new(DestinationId(4), CacheNamespace(0)).with_role(WorkerRole::Decode),
+            ],
+            RoutingConfig::default(),
+        )
+        .unwrap();
+        let mut stateless: Vec<_> = state.available_stateless_destinations().collect();
+        stateless.sort();
+        assert_eq!(stateless, vec![DestinationId(1), DestinationId(2)]);
+        let sessions: Vec<_> = state.available_session_destinations().collect();
+        assert_eq!(sessions, vec![DestinationId(3)]);
+
+        // Prefix routing works across multiple Prefill (PD) destinations.
+        state.record_dispatch("shared system prompt", DestinationId(2));
+        let matches = state.prefix_matches("shared system prompt: question");
+        assert_eq!(matches.get(&DestinationId(2)), Some(&20));
+
+        // Opening a session on a Prefill destination is rejected.
+        assert!(state.opened(1, DestinationId(1)).is_err());
+        state.opened(1, DestinationId(3)).unwrap();
+        assert_eq!(state.session_destination(1).unwrap(), DestinationId(3));
     }
 }

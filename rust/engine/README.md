@@ -1587,3 +1587,38 @@ the two-process Mooncake TCP transfer test:
 cargo test --release --offline --manifest-path rust/Cargo.toml -p engine \
   --features nccl,mooncake mooncake_two_process_tcp_real_buffer_transfer -- --ignored --nocapture
 ```
+
+### Runner PD lifecycle
+
+`runner::pd` wires `TransferRuntime` into Prefill and Decode runners for
+stateless full-input Qwen3.5 requests while preserving `Unified` execution for
+persistent sessions:
+
+- `WorkerRole` (`Unified`, `Prefill`, `Decode`), `PdControlToDecode`,
+  `PdControlToPrefill`, `PdPhaseEvent`, and `StateTransferAdapter<M, P>`.
+- `Qwen3_5ShardTransferAdapter<T>` exports and imports pooled per-rank shard
+  buffers directly from `Qwen3_5StateCopyPlan` without dense canonical CPU
+  assembly, retaining source `KVContext` ownership inside `TransferRegion` until
+  `TransferEvent::SourceDrained`.
+- `PrefillRunner` separates `max_pending_exports` from
+  `transfer_config.max_active_transfers` so subsequent requests continue GPU
+  prefill while an earlier transfer is in flight; `DecodeRunner` reserves pool
+  capacity before `HandoffAccepted`, waits for both `DestinationReady` and GPU
+  H2D install (`KVContext::from_imported`), emits P's first token once (0 D
+  forwards for `max_new_tokens == 1` or EOS), and streams remaining decode tokens.
+- `Scheduler` / `RoutingRuntime` accepts `WorkerRole` (`Unified`, `Prefill`,
+  `Decode`) via `LocalDestination::with_role(...)`: Decode-only ingress is
+  rejected, persistent sessions (`open_session` / `session_id.is_some()`) stay
+  strictly on `Unified` destinations, and stateless full-input requests route
+  onto `Prefill` (PD) destinations with existing `PrefixTree` prefix-aware
+  routing across multiple PD pairs.
+
+Run the ordinary CPU/mock PD lifecycle suite, or include the real Qwen3.5 tiny
+GPU concurrency/cross-layout and Mooncake TCP tests:
+
+```bash
+cargo test --release --offline --manifest-path rust/Cargo.toml -p engine runner::pd::tests
+QWEN35_TEST_MODEL=/absolute/path/to/tiny \
+  cargo test --release --offline --manifest-path rust/Cargo.toml -p engine \
+  --features nccl,mooncake runner::pd::tests -- --include-ignored --nocapture
+```

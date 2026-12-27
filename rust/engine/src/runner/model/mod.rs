@@ -12,12 +12,13 @@ pub use error::ModelError;
 pub use output::{GpuTokenPredictionHandle, ModelTokens, NextToken};
 pub use qwen2::{CudaGraphMetrics, Qwen2Config, Qwen2Engine, WorkspaceMetrics};
 pub use qwen3_5::{
-    Qwen3_5Config, Qwen3_5Context, Qwen3_5CudaGraphMetrics, Qwen3_5Dtype, Qwen3_5Engine,
-    Qwen3_5ExecutionView, Qwen3_5HiddenAct, Qwen3_5LayerType, Qwen3_5ModelType,
-    Qwen3_5ParallelConfig, Qwen3_5ParallelContext, Qwen3_5ParallelEngine,
-    Qwen3_5ParallelSessionState, Qwen3_5ParallelStatePool, Qwen3_5PrefixState, Qwen3_5RopeType,
-    Qwen3_5SessionState, Qwen3_5Snapshot, Qwen3_5StateComponent, Qwen3_5StateCopyBlock,
-    Qwen3_5StateCopyPlan, Qwen3_5StatePool, Qwen3_5TextConfig, Qwen3_5WorkspaceMetrics,
+    build_shard_transfer_manifest, shard_layout_tag, Qwen3_5Config, Qwen3_5Context,
+    Qwen3_5CudaGraphMetrics, Qwen3_5Dtype, Qwen3_5Engine, Qwen3_5ExecutionView, Qwen3_5HiddenAct,
+    Qwen3_5LayerType, Qwen3_5ModelType, Qwen3_5ParallelConfig, Qwen3_5ParallelContext,
+    Qwen3_5ParallelEngine, Qwen3_5ParallelSessionState, Qwen3_5ParallelStatePool,
+    Qwen3_5PrefixState, Qwen3_5RopeType, Qwen3_5SessionState, Qwen3_5Snapshot,
+    Qwen3_5StateComponent, Qwen3_5StateCopyBlock, Qwen3_5StateCopyPlan, Qwen3_5StatePool,
+    Qwen3_5TextConfig, Qwen3_5WorkspaceMetrics, SHARD_TRANSFER_SCHEMA_VERSION,
 };
 pub use simple_mlp::{SimpleMLPConfig, SimpleMLPEngine, INPUT_DIM};
 pub use submission::SubmittedGpuWorkWithCompletion;

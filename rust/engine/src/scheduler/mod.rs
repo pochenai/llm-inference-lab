@@ -11,6 +11,6 @@ pub use forwarding::{
 pub use observer::{MetricsObserver, RequestStats, SchedulerObserver};
 pub use routing::{
     CacheNamespace, Destination, DestinationCandidate, DestinationId, RandomPrefixPolicy,
-    RoutingConfig, RoutingPolicy,
+    RoutingConfig, RoutingPolicy, WorkerRole,
 };
 pub use scheduler::Scheduler;

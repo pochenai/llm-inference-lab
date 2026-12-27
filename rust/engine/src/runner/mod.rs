@@ -2,6 +2,7 @@ pub mod kv_pool;
 pub mod loader;
 pub mod model;
 pub mod model_runner;
+pub mod pd;
 mod prefix_cache;
 pub mod transfer;
 mod upload;

@@ -137,12 +137,41 @@ impl<F: RequestForwarder, P: RoutingPolicy> RoutingRuntime<F, P> {
                 matched_prefix_bytes: 0,
             });
         }
-        let matches = request
-            .map(|request| self.state.prefix_matches(&request.input))
-            .unwrap_or_default();
+        let Some(request) = request else {
+            let candidates: Vec<_> = self
+                .state
+                .available_session_destinations()
+                .map(|destination| DestinationCandidate {
+                    destination,
+                    matched_prefix_bytes: 0,
+                })
+                .collect();
+            if candidates.is_empty() {
+                return Err(if self.state.has_unified_destination() {
+                    EngineError::ChannelClosed
+                } else {
+                    EngineError::InvalidInput(
+                        "persistent sessions require a Unified destination".into(),
+                    )
+                });
+            }
+            let selected = self
+                .policy
+                .select(&candidates)
+                .ok_or(EngineError::ChannelClosed)?;
+            return candidates
+                .into_iter()
+                .find(|candidate| candidate.destination == selected.destination)
+                .ok_or_else(|| {
+                    EngineError::Internal(
+                        "routing policy selected an ineligible destination".into(),
+                    )
+                });
+        };
+        let matches = self.state.prefix_matches(&request.input);
         let candidates: Vec<_> = self
             .state
-            .available_destinations()
+            .available_stateless_destinations()
             .map(|destination| DestinationCandidate {
                 destination,
                 matched_prefix_bytes: matches.get(&destination).copied().unwrap_or(0),

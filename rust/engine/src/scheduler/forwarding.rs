@@ -1,4 +1,4 @@
-use super::routing::{CacheNamespace, Destination, DestinationId};
+use super::routing::{CacheNamespace, Destination, DestinationId, WorkerRole};
 use crate::{
     error::EngineError,
     types::{RunnerCommand, RunnerReply},
@@ -64,10 +64,17 @@ impl LocalDestination {
         replies: mpsc::UnboundedReceiver<RunnerReply>,
     ) -> Self {
         Self {
-            destination: Destination { id, namespace },
+            destination: Destination::new(id, namespace),
             commands,
             replies,
         }
+    }
+
+    /// Advertise an explicit execution role (e.g., `WorkerRole::Prefill` for a
+    /// paired Prefill->Decode ingress endpoint).
+    pub fn with_role(mut self, role: WorkerRole) -> Self {
+        self.destination.role = role;
+        self
     }
 }
 
