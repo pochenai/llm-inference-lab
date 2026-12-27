@@ -32,6 +32,14 @@ prefill, greedy decoding, EOS and normal session cleanup. `--max-batch-tokens`
 controls Runner chunking (`--chunk-size` remains an alias). `--repeat 2` checks
 independent requests and state release.
 
+The same example accepts `--tp-size`, `--attention-tp-size`, `--ep-size`,
+`--devices` and `--simulate` for parallel Runner execution. It uses a
+`Qwen3_5ParallelStatePool` containing one existing hybrid pool per rank; widths
+are selected at startup and all ranks finish before logical session progress
+commits. Parallel execution is eager with serial sessions and host feedback;
+`--cuda-graph` is currently supported only by the single-rank path. See the
+[parallel Runner guide](../README.md#qwen35-tensor-and-expert-parallel-correctness-baseline).
+
 `Qwen3_5StatePool<T>` wraps the existing `NaiveKVPool<T>`: shared backing buffers
 are allocated at startup, while each prefill chunk reserves only its new token
 slots and each decode appends one slot. Mapping rows, token slots and maximum

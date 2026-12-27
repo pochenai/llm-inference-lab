@@ -286,10 +286,10 @@ impl<T: DType> Default for Replicas<T> {
 /// One admission owner for multiple TP workers. Local simulation shares immutable
 /// replicated weights but allocates separate rank-local KV and recurrent state.
 pub struct Qwen3_5ParallelEngine<T: DType = bf16> {
-    ranks: Vec<Arc<Qwen3_5Engine<T>>>,
-    collective: Arc<Collective>,
-    groups: Arc<Vec<Arc<Collective>>>,
-    admission: Arc<tokio::sync::Mutex<()>>,
+    pub(super) ranks: Vec<Arc<Qwen3_5Engine<T>>>,
+    pub(super) collective: Arc<Collective>,
+    pub(super) groups: Arc<Vec<Arc<Collective>>>,
+    pub(super) admission: Arc<tokio::sync::Mutex<()>>,
 }
 
 pub struct Qwen3_5ParallelContext<T: DType = bf16> {
@@ -411,6 +411,14 @@ impl<T: WeightElement + ElementType> Qwen3_5ParallelEngine<T> {
     }
     pub fn config(&self) -> &Qwen3_5Config {
         self.ranks[0].config()
+    }
+
+    /// Rank-local pool geometry; capacities are shared logical limits per rank.
+    pub fn kv_pool_config(
+        &self,
+        max_seq_len: usize,
+    ) -> Result<crate::runner::kv_pool::NaiveKVPoolConfig> {
+        self.ranks[0].kv_pool_config(max_seq_len)
     }
 
     pub async fn new_context(&self, max_seq_len: usize) -> Result<Qwen3_5ParallelContext<T>> {

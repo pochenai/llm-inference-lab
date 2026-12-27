@@ -270,6 +270,12 @@ impl<P: KVPool> KVContext<P> {
         self.state.as_ref().unwrap()
     }
 
+    /// Composite models move rank-local contexts into workers while retaining
+    /// this outer context's reservation and commit boundary.
+    pub(in crate::runner) fn state_mut(&mut self) -> &mut P::ContextState {
+        self.state.as_mut().unwrap()
+    }
+
     /// Newest reserved append, not the full in-flight FIFO; returning a copy
     /// does not expose mutable progress.
     pub fn pending_range(&self) -> Option<Range<usize>> {

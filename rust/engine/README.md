@@ -1241,6 +1241,60 @@ multi-node launch protocol. It serializes whole logical steps, waits for every
 rank's GPU completion, and publishes history only after all ranks agree. A
 cancelled context is invalid; a failed rank aborts its collective domain.
 
+The regular `qwen3_5` example also accepts these parallel widths and devices and
+runs through Scheduler -> ModelRunner -> `Qwen3_5ParallelEngine`. For example:
+
+```bash
+cargo run --release --offline --manifest-path rust/Cargo.toml -p engine \
+  --example qwen3_5 -- --model-dir ../models/Qwen3.5-35B-A3B \
+  --tp-size 2 --ep-size 2 --devices 0 --simulate \
+  --prompt 'Count from one to five.' --max-new-tokens 3 --repeat 2
+```
+
+For physical GPUs, build with `--features nccl`, use `--devices 0,1` and omit
+`--simulate`. Attention TP defaults to stage TP; `--attention-tp-size` can select
+a smaller supported divisor. All widths are startup parameters. Parallel
+`--cuda-graph` is rejected explicitly; this adapter uses eager execution and host
+token feedback. Single-rank Graph execution remains available.
+
+`Qwen3_5ParallelStatePool` aggregates the existing rank-local hybrid state pools.
+Each logical session reserves a row on every rank, then allocates KV slots for
+each append on the owning rank's fixed stream. Pool metrics sum physical memory
+across ranks. Runner owns chunking, multi-request batch selection, streaming,
+greedy budgets/EOS and session continuation; the model currently executes sessions
+within each batch serially. There is no packed multi-session rank kernel or
+submission-first overlap in this adapter. Prefix reuse remains unsupported.
+
+An outer logical append commits only after all rank forwards complete and their
+tokens agree. Invalid histories are rejected before collective entry. Worker
+errors/panics abort all operator groups. Cancellation leaves the logical append
+uncommitted and unusable; detached workers retain their physical contexts and
+domain admission until GPU work drains. Runner shutdown uses its existing drain
+path. This is a local-process domain adapter, not a cross-process Runner launcher
+or multi-node ingress/bootstrap implementation.
+
+Run the pooled/Runner and gated lifecycle regressions with:
+
+```bash
+QWEN35_TEST_MODEL=/absolute/path/to/checkpoint \
+  cargo test --release --offline --manifest-path rust/Cargo.toml -p engine \
+  --features nccl qwen3_5_parallel_runner -- --ignored --nocapture
+```
+
+Runner integration validation on 2026-12-27 passed all 153 ordinary engine tests
+and four compile-fail documentation tests. Both new tiny-fixture regressions
+passed: stage TP=4/attention TP=2/EP=4 pooled execution, chunked multi-request
+streams, session continuation, asymmetric row-allocation rollback, invalid-history
+isolation, capacity rejection, and gated cancellation/collective-failure cleanup.
+The actual 35B checkpoint also passed the regular `qwen3_5` example with
+`--tp-size 2 --ep-size 2 --simulate --prompt 'Count from 1 to 5.'
+--max-new-tokens 3 --max-batch-tokens 32 --repeat 2`: both requests returned
+`1, ` and all rank-local session resources returned to the initial pool metrics.
+This run uses host reductions, not native multi-rank NCCL. Commands and logs are
+under the ignored `rust/engine/artifacts/parallel-runner-20261227/` directory.
+Examples compile with and without the `nccl` feature. Physical multi-GPU Runner
+execution remains unvalidated.
+
 The opt-in numerical test compares complete-model prefill and two cached decode
 steps against TP=2, checking every logit and the predicted token. It accepts either
 the existing tiny fixture or the real checkpoint:

@@ -44,7 +44,7 @@ GPUs. Multi-GPU and PD experiments require the corresponding GPU allocation.
 | Week / unit | Brief content | Status |
 | --- | --- | --- |
 | 10 | [Qwen3.5-35B-A3B BF16 text engine](rust/engine/examples/qwen3_5.md), target-specific state/operators, and single-GPU Runner | ✅ Done; random sampling is an optional TODO |
-| 11 | Execution domains, model parallelism and replica routing | 🚧 TP/EP correctness and two-process native NCCL inference validated on one GPU; Runner integration next |
+| 11 | Execution domains, model parallelism and replica routing | 🚧 TP/EP integrated with local Runner and rank-local pools; physical multi-GPU and cross-node validation pending |
 | 12 | Prefill/decode disaggregation and whole-state handoff | ⬜ Next after W11; homogeneous whole-state handoff using CPU staging and TCP first |
 | 13 | Official Qwen3.5-35B-A3B-FP8 execution | ⬜ Planned; block scales, dynamic activation quantization, memory/quality/performance validation |
 | 14 | Speculative decoding | ⬜ Planned; one draft/verify path with state rollback |
@@ -70,10 +70,10 @@ against this baseline; INT4/AWQ/GGUF support is optional. FP8 alone does not mak
 
 ## Current baseline and next experiment
 
-- Next: integrate the validated Qwen3.5 TP/EP executor with Runner batching,
-  sessions, streaming, cancellation and failure cleanup. TP/EP widths remain
-  startup parameters; distributed CUDA Graph support needs separate validation.
-  Then implement PD export/transfer/import of KV and recurrent state, initially
+- Qwen3.5 TP/EP now uses Runner batching, sessions and streaming with rank-local
+  pooled state, eager serial session execution and host feedback. TP/EP widths
+  remain startup parameters; distributed CUDA Graph support needs separate validation.
+  Next: implement PD export/transfer/import of KV and recurrent state, initially
   with identical model, dtype and TP/EP layout, CPU staging and TCP. See the
   [parallel validation record](rust/engine/README.md#qwen35-tensor-and-expert-parallel-correctness-baseline).
 - Unified `CausalModel::next_tokens`; Runner owns greedy generation, EOS/budgets,

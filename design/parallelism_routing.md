@@ -1,8 +1,10 @@
 # Parallel execution, routing and state handoff
 
-Status: proposed execution-domain architecture. A standalone Qwen3.5 TP/EP
-correctness executor now exists; see the engine README. It does not implement the
-ModelRunner domain coordinator, distributed ingress or multi-node bootstrap below.
+Status: proposed execution-domain architecture. Qwen3.5 TP/EP supports standalone
+execution and a local-process ModelRunner adapter with rank-local pooled state;
+see the engine README. Distributed ingress, multi-node bootstrap and PD handoff
+below remain proposed. Parallel Runner execution currently uses eager, serial
+sessions with host feedback; it does not implement distributed Graph/overlap.
 This document extends [spec.md](spec.md) and
 [prefix_cache_routing.md](prefix_cache_routing.md). Existing request, forwarding,
 local KV and GPU-completion contracts remain authoritative. Only the boundaries

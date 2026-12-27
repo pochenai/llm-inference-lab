@@ -146,7 +146,7 @@ pub struct Qwen3_5Engine<T: DType = bf16> {
     lm_head: Weight<T>,
     frequencies: Norm,
     eos: Vec<u32>,
-    policy: Arc<dyn SchedulingPolicy>,
+    pub(super) policy: Arc<dyn SchedulingPolicy>,
     pub(super) owner: Arc<()>,
     weight_bytes: usize,
     workspaces: Arc<WorkspacePool<T>>,

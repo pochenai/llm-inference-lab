@@ -2,16 +2,20 @@
 
 use anyhow::{ensure, Result};
 use clap::Parser;
+use cuda_async::scheduling_policies::SchedulingPolicy;
 use engine::{
     runner::{
         kv_pool::KVPool,
-        model::{Qwen3_5Engine, Qwen3_5StatePool},
+        model::{
+            CausalModel, Qwen3_5Engine, Qwen3_5ParallelConfig, Qwen3_5ParallelEngine,
+            Qwen3_5ParallelStatePool, Qwen3_5StatePool,
+        },
         model_runner::RunnerBuilder,
     },
     scheduler::Scheduler,
     types::{SamplingConfig, SessionRequest},
 };
-use std::{num::NonZeroUsize, path::PathBuf, time::Instant};
+use std::{num::NonZeroUsize, path::PathBuf, sync::Arc, time::Instant};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -19,6 +23,21 @@ use tokio_util::sync::CancellationToken;
 struct Args {
     #[arg(long)]
     model_dir: PathBuf,
+    /// Total stage ranks; defaults to the single-GPU engine.
+    #[arg(long, default_value_t = 1)]
+    tp_size: usize,
+    /// Attention group width; defaults to the stage rank count.
+    #[arg(long)]
+    attention_tp_size: Option<usize>,
+    /// Whole-expert group width over the same stage ranks.
+    #[arg(long, default_value_t = 1)]
+    ep_size: usize,
+    /// Execute logical ranks on one device using host reductions.
+    #[arg(long)]
+    simulate: bool,
+    /// One device for simulation, otherwise one distinct device per stage rank.
+    #[arg(long, value_delimiter = ',', default_value = "0")]
+    devices: Vec<usize>,
     #[arg(
         long,
         default_value = "Explain what a language model is in one sentence."
@@ -43,8 +62,69 @@ struct Args {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    let policy = cuda_async::device_context::global_policy(0)?;
+    ensure!(!args.devices.is_empty(), "provide at least one device");
+    let policy = cuda_async::device_context::global_policy(args.devices[0])?;
     let started = Instant::now();
+    let text = format!(
+        "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+        args.prompt
+    );
+    if args.tp_size != 1
+        || args.ep_size != 1
+        || args.attention_tp_size.unwrap_or(1) != 1
+        || args.simulate
+    {
+        ensure!(
+            !args.cuda_graph,
+            "parallel Runner CUDA Graph replay is not implemented"
+        );
+        let layout = Qwen3_5ParallelConfig {
+            tp_size: args.tp_size,
+            attention_tp_size: args.attention_tp_size.unwrap_or(args.tp_size),
+            ep_size: args.ep_size,
+        };
+        let model = if args.simulate {
+            ensure!(args.devices.len() == 1, "simulation uses one physical GPU");
+            Qwen3_5ParallelEngine::<cutile::core::bf16>::simulated(
+                &args.model_dir,
+                args.devices[0],
+                layout,
+            )
+            .await?
+        } else {
+            #[cfg(feature = "nccl")]
+            {
+                Qwen3_5ParallelEngine::<cutile::core::bf16>::nccl(
+                    &args.model_dir,
+                    &args.devices,
+                    layout,
+                )
+                .await?
+            }
+            #[cfg(not(feature = "nccl"))]
+            {
+                anyhow::bail!("build with --features nccl for physical ranks, or use --simulate");
+            }
+        };
+        let (ids, max_seq_len) = encode(&args, model.tokenizer(), &text)?;
+        if let Some(path) = &args.logits {
+            let mut context = model.new_context(max_seq_len).await?;
+            let (_, logits) = model.step_with_logits(&ids, &mut context).await?;
+            write_logits(path, logits)?;
+        }
+        let pool =
+            Qwen3_5ParallelStatePool::new(&model, model.kv_pool_config(max_seq_len)?).await?;
+        eprintln!(
+            "Loaded {} ranks in {:.2}s",
+            args.tp_size,
+            started.elapsed().as_secs_f64()
+        );
+        return run(&args, model, pool, policy, text).await;
+    }
+    ensure!(
+        args.devices.len() == 1,
+        "single-rank execution uses one device"
+    );
     let model = Qwen3_5Engine::<cutile::core::bf16>::load(&args.model_dir, &policy).await?;
     let model = if args.cuda_graph {
         model.with_cuda_graphs()
@@ -56,20 +136,7 @@ async fn main() -> Result<()> {
         model.weight_bytes(),
         started.elapsed().as_secs_f64()
     );
-    let text = format!(
-        "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
-        args.prompt
-    );
-    let encoded = model
-        .tokenizer()
-        .encode(text.as_str(), false)
-        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-    let max_seq_len = encoded
-        .get_ids()
-        .len()
-        .checked_add(args.max_new_tokens.get())
-        .ok_or_else(|| anyhow::anyhow!("sequence length overflow"))?;
-    let pool = Qwen3_5StatePool::new(&model, model.kv_pool_config(max_seq_len)?, &policy).await?;
+    let (ids, max_seq_len) = encode(&args, model.tokenizer(), &text)?;
     eprintln!(
         "State budget: {} bytes/session",
         model
@@ -78,19 +145,45 @@ async fn main() -> Result<()> {
             .state_bytes::<cutile::core::bf16>(max_seq_len)
             .unwrap()
     );
-    if let Some(path) = args.logits {
+    let pool = Qwen3_5StatePool::new(&model, model.kv_pool_config(max_seq_len)?, &policy).await?;
+    if let Some(path) = &args.logits {
         let mut context = model.new_context(max_seq_len).await?;
-        let (_, logits) = model
-            .step_with_logits(encoded.get_ids(), &mut context)
-            .await?;
-        std::fs::write(
-            path,
-            logits
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .collect::<Vec<u8>>(),
-        )?;
+        let (_, logits) = model.step_with_logits(&ids, &mut context).await?;
+        write_logits(path, logits)?;
     }
+    run(&args, model, pool, policy, text).await
+}
+
+fn encode(args: &Args, tokenizer: &tokenizers::Tokenizer, text: &str) -> Result<(Vec<u32>, usize)> {
+    let encoded = tokenizer
+        .encode(text, false)
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    let max_seq_len = encoded
+        .get_ids()
+        .len()
+        .checked_add(args.max_new_tokens.get())
+        .ok_or_else(|| anyhow::anyhow!("sequence length overflow"))?;
+    Ok((encoded.get_ids().to_vec(), max_seq_len))
+}
+
+fn write_logits(path: &std::path::Path, logits: Vec<f32>) -> Result<()> {
+    std::fs::write(
+        path,
+        logits
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<u8>>(),
+    )?;
+    Ok(())
+}
+
+async fn run<M: CausalModel<P> + 'static, P: KVPool + 'static>(
+    args: &Args,
+    model: M,
+    pool: Arc<P>,
+    policy: Arc<dyn SchedulingPolicy>,
+    text: String,
+) -> Result<()> {
     let initial = pool.metrics();
     let cancel = CancellationToken::new();
     let (commands, command_rx) = mpsc::unbounded_channel();

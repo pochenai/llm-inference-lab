@@ -306,7 +306,7 @@ GPUs. Multi-GPU and PD experiments require the corresponding GPU allocation.
 | Unit | Main change | Evidence / acceptance |
 | --- | --- | --- |
 | W10 | Qwen3.5-35B-A3B BF16 text engine and single-GPU Runner | Done; random sampling is an optional TODO outside acceptance |
-| W11 | Execution domains, model parallelism and replica routing | In progress; TP/EP and single-GPU two-process native NCCL correctness validated; Runner integration next, physical multi-GPU validation pending |
+| W11 | Execution domains, model parallelism and replica routing | In progress; TP/EP local Runner integration and rank-local pooled state implemented; physical multi-GPU validation pending |
 | W12 | PD disaggregation and whole-state handoff | Planned after W11; homogeneous layout/partition shape, CPU staging and TCP first, completion and safe cleanup |
 | W13 | Official Qwen3.5-35B-A3B-FP8 execution | Planned; block scales, dynamic activation quantization and memory/quality/performance against BF16 |
 | W14 | Speculative decoding | Planned; one draft/verify path, state rollback and measured net benefit |
@@ -1017,9 +1017,12 @@ Its full CLI/capability surface is broader than the minimum experiments below.
 #### W11: execution domains, parallelism and collectives
 
 Status: standalone Qwen3.5 TP/EP execution and two-process native NCCL inference
-on one GPU are validated, including the real 35B checkpoint. The next step is
-Runner integration for batching, sessions, streaming, cancellation and failure
-cleanup. Physical multi-GPU and cross-node execution remain unvalidated. See the
+on one GPU are validated, including the real 35B checkpoint. TP/EP now integrates
+with local Runner batching, sessions and streaming through rank-local hybrid
+state pools and an all-rank completion boundary. Execution is eager with serial
+sessions and host feedback. Cross-process Runner launch and distributed
+Graph/overlap are not implemented; physical multi-GPU and cross-node execution
+remain unvalidated. See the
 [parallel validation record](rust/engine/README.md#qwen35-tensor-and-expert-parallel-correctness-baseline).
 
 - Route across independent domains; keep local batching in ModelRunner. There is
