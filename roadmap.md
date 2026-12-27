@@ -95,7 +95,7 @@ W9 is complete. Keep all recorded static and fixed-cohort comparisons as baselin
 they do not establish sustained-load serving throughput or generation quality.
 
 The remaining spine follows execution ownership first: Qwen3.5-35B-A3B BF16
-text-only inference and sampling (W10), multi-GPU execution (W11), and homogeneous
+greedy text-only inference (W10), multi-GPU execution (W11), and homogeneous
 BF16 PD handoff (W12). Then add official FP8 (W13), MTP speculative decoding (W14),
 hierarchical state caching (W15), and integrated load validation (W16). This order
 validates parallel execution and state handoff before adding precision or speculative
@@ -117,7 +117,8 @@ adapter, if needed, is an auxiliary artifact rather than another model-support t
 
 | Mechanism | Main-track decision | Smallest complete scope |
 | --- | --- | --- |
-| Modern model and sampling | Required, W10 | Official Qwen3.5-35B-A3B BF16 checkpoint, text-only inference; its attention/recurrent state; greedy plus temperature/top-k/top-p sampling, EOS and seeded reference checks |
+| Modern model and greedy generation | Required, W10 | Official Qwen3.5-35B-A3B BF16 checkpoint, text-only inference; its attention/recurrent state; greedy generation, EOS and reference checks |
+| Random sampling | Optional TODO; deferred | GPU temperature/top-k/top-p and seeded categorical sampling; not required for W10 completion or TP/EP and PD work |
 | True quantization | Required, W13 | Official Qwen3.5-35B-A3B-FP8; block-scaled weights, dynamic activation quantization, excluded high-precision modules and memory/quality/latency against BF16 |
 | Parallel execution and routing | Required, W11/W12/W16 | Follow [the architecture contract](design/parallelism_routing.md); prove TP and external replica routing, plus PP/EP execution where required by the chosen model/placement |
 | PD disaggregation | Required, W12 | Same model/dtype/layout/partition shape; whole-state transfer with completion, ownership and failure cleanup |
@@ -304,9 +305,9 @@ GPUs. Multi-GPU and PD experiments require the corresponding GPU allocation.
 
 | Unit | Main change | Evidence / acceptance |
 | --- | --- | --- |
-| W10 | Qwen3.5-35B-A3B BF16 text-only inference and GPU sampling | Planned; target-specific operators/state and numerical/sampling references |
-| W11 | Execution domains, model parallelism and replica routing | Planned; TP and external DP, required PP/EP paths, topology/collective evidence |
-| W12 | PD disaggregation and whole-state handoff | Planned; homogeneous layout/partition shape, completion and safe cleanup |
+| W10 | Qwen3.5-35B-A3B BF16 text engine and single-GPU Runner | Done; random sampling is an optional TODO outside acceptance |
+| W11 | Execution domains, model parallelism and replica routing | In progress; TP/EP and single-GPU two-process native NCCL correctness validated; Runner integration next, physical multi-GPU validation pending |
+| W12 | PD disaggregation and whole-state handoff | Planned after W11; homogeneous layout/partition shape, CPU staging and TCP first, completion and safe cleanup |
 | W13 | Official Qwen3.5-35B-A3B-FP8 execution | Planned; block scales, dynamic activation quantization and memory/quality/performance against BF16 |
 | W14 | Speculative decoding | Planned; one draft/verify path, state rollback and measured net benefit |
 | W15 | Hierarchical KV/model-state caching | Planned; bounded GPU/CPU tiers, eviction/reload and recompute comparison |
@@ -368,7 +369,7 @@ model loader
   -> W8: Qwen kernel/split-KV optimization + optional decode CUDA Graph
   -> matched eager/Graph SGLang performance comparison
   -> radix prefix reuse + cache-aware routing; separate quantization follow-up
-  -> W10: Qwen3.5-35B-A3B BF16 text-only inference + sampling
+  -> W10: Qwen3.5-35B-A3B BF16 greedy text-only inference
   -> W11: model parallelism + replica routing -> W12: BF16 PD handoff
   -> W13: official FP8 -> W14: MTP speculative decoding
   -> W15: hierarchical KV/state cache -> W16: load validation + integrated report
@@ -967,7 +968,12 @@ and [retained SGLang comparison](rust/profiling/qwen2/prefix-cache-comparison-20
 
 ### Phase C: one modern BF16 model (W10)
 
-#### W10: Qwen3.5-35B-A3B BF16 text-only inference, state, and sampling
+#### W10: Qwen3.5-35B-A3B BF16 text-only inference, state, and greedy generation
+
+Status: the BF16 greedy text-engine and single-GPU Runner milestone is complete.
+Temperature/top-k/top-p and seeded categorical sampling are an optional TODO,
+outside W10 acceptance and the current TP/EP-to-PD critical path. Implementation
+and validation are recorded in the [engine guide](rust/engine/examples/qwen3_5.md).
 
 **Focus**
 
@@ -978,8 +984,7 @@ and [retained SGLang comparison](rust/profiling/qwen2/prefix-cache-comparison-20
 - Account for weights, KV/recurrent state and workspace together. Fit the model with
   a sufficient-memory rented GPU for the initial BF16 baseline; W11 then adds sharding.
   W10 does not depend on FP8 or assume 35B fits the current GPU.
-- Complete the generation path beyond argmax: GPU temperature, top-k/top-p and seeded
-  categorical sampling. Preserve greedy, EOS, token budgets and overlap semantics.
+- Preserve greedy generation, EOS, token budgets and overlap semantics.
 - For a hybrid target, define state snapshots/restoration and prefix-reuse boundaries;
   recurrent state is not an arbitrary sliceable sequence of KV slots.
 
@@ -987,13 +992,17 @@ and [retained SGLang comparison](rust/profiling/qwen2/prefix-cache-comparison-20
 
 - [ ] Check layer outputs/logits and full vs cached/chunked generation against the
   pinned independent reference; cover multiple lengths and session continuation.
-- [ ] Validate sampler masks/normalization and seeded repeatability; use a small
-  distribution-frequency test in addition to the greedy regression. Seeded output
-  need not match a different library's RNG stream.
 - [ ] Record resident weights, state bytes/token or bytes/request, workspace peak and
   one short/long prefill + decode baseline. Recheck after quantization.
 - [ ] Explain MHA/GQA/MLA, MoE and recurrent state with a small cost/state table;
   implementation depth follows the chosen target, not the number of architecture names.
+
+**Optional TODO: random sampling (deferred)**
+
+- [ ] Implement GPU temperature, top-k/top-p and seeded categorical sampling.
+  Validate masks/normalization, seeded repeatability and small-distribution
+  frequencies. Seeded output need not match a different library's RNG stream.
+  This TODO does not block W10 completion, W11 parallel execution or W12 PD.
 
 References: the chosen model's official config/report and Transformers reference;
 [DeepSeek-V2](https://arxiv.org/abs/2405.04434) and
@@ -1006,6 +1015,12 @@ actions and control ownership. It is a proposed architecture, not implemented su
 Its full CLI/capability surface is broader than the minimum experiments below.
 
 #### W11: execution domains, parallelism and collectives
+
+Status: standalone Qwen3.5 TP/EP execution and two-process native NCCL inference
+on one GPU are validated, including the real 35B checkpoint. The next step is
+Runner integration for batching, sessions, streaming, cancellation and failure
+cleanup. Physical multi-GPU and cross-node execution remain unvalidated. See the
+[parallel validation record](rust/engine/README.md#qwen35-tensor-and-expert-parallel-correctness-baseline).
 
 - Route across independent domains; keep local batching in ModelRunner. There is
   no request-level DP inside a domain in this design. Attention TP, dense TP, EP
@@ -1031,6 +1046,9 @@ References: [NCCL collectives](https://docs.nvidia.com/deeplearning/nccl/user-gu
 
 #### W12: PD disaggregation and whole-state handoff
 
+- Build the first learning implementation with GPU-to-CPU staging, TCP between
+  processes, and CPU-to-GPU import. Keep model-state handoff separate from the
+  byte-transfer backend; NIXL/Mooncake integration can follow this working baseline.
 - First implement BF16 PD using the specification's same-model, same-dtype, same-layout
   and same logical partition-shape path. FP8 PD is a later regression after W13. Transfer the whole committed model state directly
   between P/D domains; keep routing metadata separate from tensor transport.
@@ -1218,7 +1236,7 @@ These are optional branches, not prerequisites for W16 completion:
 | torch.compile、CUDA Graph | W4 CUDA Graph; torch.compile is an optional reference comparison | 产生编译瓶颈后再学 Inductor / Triton / MLIR 细节 |
 | Speculative decoding / tree attention | W14 requires one linear draft/verify path; tree variants are optional | Add variants only for a measured acceptance/verification bottleneck |
 | MoE, MLA, hybrid state | W10 implements only the selected target architecture; compare the others conceptually | No additional model family is required |
-| Sampling、structured output | W10 temperature/top-k/top-p sampling; W14 speculative verification; structured output optional | 需要语法约束输出时读 [vLLM Structured Outputs](https://docs.vllm.ai/en/latest/features/structured_outputs/) |
+| Sampling、structured output | Random sampling is an optional TODO outside W10 acceptance; W14 speculative verification remains planned; structured output optional | 需要语法约束输出时读 [vLLM Structured Outputs](https://docs.vllm.ai/en/latest/features/structured_outputs/) |
 | LoRA、多模态、RL rollout serving | 了解额外状态 / 编码 / 权重版本会影响调度 | 遇到相关使用场景时选择一条支线，不同时展开 |
 | Mojo / MAX | Optional language/runtime comparison; Rust/cuTile remains the implementation spine | Revisit one validated operator if the language/runtime itself becomes a research question |
 | 本地模型托管 | 不列为本轮必做周任务 | 未来本地部署的参考：[Strata](https://github.com/Niko1221/Strata) |

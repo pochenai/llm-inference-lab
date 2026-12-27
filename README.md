@@ -43,16 +43,16 @@ GPUs. Multi-GPU and PD experiments require the corresponding GPU allocation.
 
 | Week / unit | Brief content | Status |
 | --- | --- | --- |
-| 10 | [Qwen3.5-35B-A3B BF16 text engine](rust/engine/examples/qwen3_5.md), target-specific state/operators, and GPU sampling | 🚧 BF16 engine and single-GPU Runner integration implemented; GPU sampling pending |
-| 11 | Execution domains, model parallelism and replica routing | 🚧 Standalone Qwen3.5 TP/EP correctness baseline; distributed Runner integration pending |
-| 12 | Prefill/decode disaggregation and whole-state handoff | ⬜ Planned; homogeneous layout and partition shape first |
+| 10 | [Qwen3.5-35B-A3B BF16 text engine](rust/engine/examples/qwen3_5.md), target-specific state/operators, and single-GPU Runner | ✅ Done; random sampling is an optional TODO |
+| 11 | Execution domains, model parallelism and replica routing | 🚧 TP/EP correctness and two-process native NCCL inference validated on one GPU; Runner integration next |
+| 12 | Prefill/decode disaggregation and whole-state handoff | ⬜ Next after W11; homogeneous whole-state handoff using CPU staging and TCP first |
 | 13 | Official Qwen3.5-35B-A3B-FP8 execution | ⬜ Planned; block scales, dynamic activation quantization, memory/quality/performance validation |
 | 14 | Speculative decoding | ⬜ Planned; one draft/verify path with state rollback |
 | 15 | Hierarchical KV/model-state caching | ⬜ Planned; bounded GPU/CPU residency, eviction and reload |
 | 16 | End-to-end load validation and integrated acceptance | ⬜ Planned; sustained arrivals, resource cleanup, routing/SLO evaluation, small ablations and one reproducible report |
 
-The remaining main track covers one modern BF16 target model and its official FP8 path
-(W13), sampling, parallel execution/PD, hierarchical state
+The remaining main track builds on the completed modern BF16 text engine with its official FP8 path
+(W13), parallel execution/PD, hierarchical state
 caching, speculation and loaded serving validation. Keep Qwen2.5-0.5B as a regression
 baseline; target the BF16 text path of Qwen3.5-35B-A3B, including its MoE and later MTP,
 rather than adding many model families or the vision encoder.
@@ -60,14 +60,22 @@ rather than adding many model families or the vision encoder.
 and [the proposed parallelism/PD architecture](design/parallelism_routing.md) separate
 required mechanisms from future capabilities. Week labels are milestones, not dates.
 
-The [W10 experiment](rust/engine/examples/qwen3_5.md) adds the BF16 text engine,
-reference checks and hybrid state budget. Single-GPU Runner integration builds on the standalone engine correctness
-baseline; GPU sampling remains pending. W13 adds the official FP8 checkpoint
+The [W10 experiment](rust/engine/examples/qwen3_5.md) completes the BF16 greedy text engine,
+reference checks, hybrid state budget and single-GPU Runner integration.
+Temperature/top-k/top-p and seeded random sampling are deferred as an optional
+TODO, outside W10 acceptance and the current TP/EP-to-PD critical path.
+W13 adds the official FP8 checkpoint
 against this baseline; INT4/AWQ/GGUF support is optional. FP8 alone does not make the
 35B model fit a 24 GiB GPU.
 
 ## Current baseline and next experiment
 
+- Next: integrate the validated Qwen3.5 TP/EP executor with Runner batching,
+  sessions, streaming, cancellation and failure cleanup. TP/EP widths remain
+  startup parameters; distributed CUDA Graph support needs separate validation.
+  Then implement PD export/transfer/import of KV and recurrent state, initially
+  with identical model, dtype and TP/EP layout, CPU staging and TCP. See the
+  [parallel validation record](rust/engine/README.md#qwen35-tensor-and-expert-parallel-correctness-baseline).
 - Unified `CausalModel::next_tokens`; Runner owns greedy generation, EOS/budgets,
   sessions and streamed text. Qwen executes ragged suffixes in one packed GPU forward.
 - Independent reference logits/tokens and full/chunked KV checks; exclusive

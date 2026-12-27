@@ -81,7 +81,10 @@ Successful GPU completion commits the history. Errors or cancellation during
 submission invalidate the context, which must then be discarded. Input errors
 before submission leave it usable. Recurrent states are exclusive and cannot
 be split into arbitrary cached prefixes. Recurrent snapshots, prefix caching,
-packed batches and GPU sampling remain subsequent work; this engine does not declare W10 complete.
+packed batches and GPU sampling were subsequent work at this standalone-baseline
+stage. The W10 BF16 greedy text-engine and single-GPU Runner milestone is now
+complete; random sampling is a deferred optional TODO outside W10 acceptance. See the
+[current engine status](../../../README.md#advanced-modern-models-and-distributed-inference-w10w16).
 
 This is a correctness baseline: prefill uses sequential DeltaNet recurrence,
 attention scans causal history, and selected-expert projections use direct FP32
