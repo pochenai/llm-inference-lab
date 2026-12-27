@@ -24,6 +24,8 @@ struct Round {
 pub(super) struct Collective {
     round: Mutex<Round>,
     changed: Condvar,
+    #[cfg(test)]
+    warm_only: bool,
     #[cfg(feature = "nccl")]
     nccl: Option<Vec<NcclRank>>,
 }
@@ -38,6 +40,8 @@ impl Collective {
                 failure: None,
             }),
             changed: Condvar::new(),
+            #[cfg(test)]
+            warm_only: false,
             #[cfg(feature = "nccl")]
             nccl: None,
         }
@@ -80,7 +84,9 @@ impl Collective {
             handles
                 .into_iter()
                 .zip(streams)
-                .map(|(handle, stream)| NcclRank {
+                .enumerate()
+                .map(|(rank, (handle, stream))| NcclRank {
+                    rank,
                     // Handles never escape; rank-local enqueue and teardown are serialized.
                     handle: Mutex::new(handle as usize),
                     stream: stream.clone(),
@@ -185,6 +191,10 @@ impl Collective {
             tensor.is_contiguous(),
             "collective requires contiguous storage"
         );
+        #[cfg(test)]
+        if self.warm_only {
+            return Ok(());
+        }
         exec.retain(self.clone())?;
         KernelInputStored::retain(&&*tensor, exec)?;
         let pointer = tensor.device_pointer().cu_deviceptr();
@@ -193,7 +203,8 @@ impl Collective {
         if let Some(ranks) = &self.nccl {
             use cudarc::nccl::{result, sys};
             let worker = ranks
-                .get(rank)
+                .iter()
+                .find(|worker| worker.rank == rank)
                 .ok_or_else(|| anyhow::anyhow!("invalid NCCL rank"))?;
             ensure!(
                 stream.cu_stream() == worker.stream.cu_stream(),
@@ -259,6 +270,8 @@ impl Collective {
 
 #[cfg(feature = "nccl")]
 struct NcclRank {
+    // Communicator-local rank; a process may own only one sparse member.
+    rank: usize,
     handle: Mutex<usize>,
     stream: Arc<cutile::cuda_core::Stream>,
 }
@@ -393,6 +406,7 @@ mod nccl_tests {
         };
         const WORKER: &str = "LLM_LAB_NCCL_PROBE_RANK";
         const ID_FILE: &str = "LLM_LAB_NCCL_PROBE_ID";
+        const MODEL: &str = "LLM_LAB_NCCL_PROBE_MODEL";
         let version = result::get_nccl_version()
             .map_err(|error| anyhow::anyhow!("NCCL version query failed: {}", error.0 as i32))?;
         ensure!(
@@ -421,6 +435,7 @@ mod nccl_tests {
             // this shared-device experiment; the parent bounds process lifetime.
             let status = unsafe { result::comm_init_rank(&mut handle, 2, id, rank) };
             let worker = NcclRank {
+                rank: rank as usize,
                 handle: Mutex::new(handle as usize),
                 stream: stream.clone(),
             };
@@ -443,7 +458,7 @@ mod nccl_tests {
                     .await?;
                 cuda_async::device_operation::with_context(|exec| {
                     cuda_async::device_operation::value(unsafe {
-                        collective.all_reduce(0, &mut values, exec)
+                        collective.all_reduce(rank as usize, &mut values, exec)
                     })
                 })
                 .schedule(&policy)?
@@ -456,7 +471,7 @@ mod nccl_tests {
                 .await?;
                 cuda_async::device_operation::with_context(|exec| {
                     cuda_async::device_operation::value(unsafe {
-                        collective.all_reduce(0, &mut values, exec)
+                        collective.all_reduce(rank as usize, &mut values, exec)
                     })
                 })
                 .schedule(&policy)?
@@ -468,6 +483,66 @@ mod nccl_tests {
                 );
             }
             eprintln!("native NCCL {version}: rank {rank}/2 passed FP32/BF16 all-reduce on GPU 0");
+
+            if let Some(model_path) = std::env::var_os(MODEL) {
+                use crate::runner::model::qwen3_5::{
+                    parallel::{Partition, Replicas},
+                    Qwen3_5Engine,
+                };
+                let mut warm = Collective::simulated(1);
+                warm.warm_only = true;
+                let warm = Arc::new(warm);
+                let mut model = Qwen3_5Engine::<bf16>::load_partition(
+                    std::path::Path::new(&model_path),
+                    &policy,
+                    Partition {
+                        size: 2,
+                        attention_size: 2,
+                        rank: rank as usize,
+                        ep_size: 2,
+                    },
+                    Some(warm.clone()),
+                    Some(warm),
+                    &mut Replicas::default(),
+                )
+                .await?;
+                let tokens = [1, 7, 9, 3, 12, 5, 8];
+                {
+                    // Compile modules and allocate scratch for both shapes before
+                    // any model collective can block a stream on its peer.
+                    let mut state = model.new_context(16).await?;
+                    for end in [5, 6, 7] {
+                        model.step_with_logits(&tokens[..end], &mut state).await?;
+                    }
+                }
+                model.test_collectives(collective.clone());
+                let mut state = model.new_context(16).await?;
+                for end in [5, 6, 7] {
+                    let (token, logits) =
+                        model.step_with_logits(&tokens[..end], &mut state).await?;
+                    let path = std::path::PathBuf::from(std::env::var(ID_FILE)?)
+                        .with_file_name(format!("rank-{rank}-{end}.f32"));
+                    let bytes: Vec<_> = logits
+                        .iter()
+                        .flat_map(|value| value.to_le_bytes())
+                        .collect();
+                    std::fs::write(path, bytes)?;
+                    eprintln!("native NCCL rank={rank}, model end={end}, token={token}");
+                }
+            }
+            // Local CUDA completion is not peer completion. Keep both native
+            // communicators alive until each process has drained its own stream.
+            let id_path = std::path::PathBuf::from(std::env::var(ID_FILE)?);
+            std::fs::write(id_path.with_file_name(format!("rank-{rank}.done")), [])?;
+            let peer_done = id_path.with_file_name(format!("rank-{}.done", 1 - rank));
+            let peer_deadline = Instant::now() + Duration::from_secs(90);
+            while !peer_done.try_exists()? {
+                ensure!(
+                    Instant::now() < peer_deadline,
+                    "peer did not complete before NCCL teardown"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
             return Ok(());
         }
         let _gpu = crate::runner::GPU_TEST_LOCK.lock().await;
@@ -494,7 +569,12 @@ mod nccl_tests {
                 .env("NCCL_NVLS_ENABLE", "0").env("NCCL_NET_GDR_LEVEL", "LOC")
                 .spawn()?);
         }
-        let deadline = Instant::now() + Duration::from_secs(90);
+        let deadline = Instant::now()
+            + Duration::from_secs(if std::env::var_os(MODEL).is_some() {
+                600
+            } else {
+                90
+            });
         loop {
             let mut finished = 0;
             for worker in &mut workers.0 {
@@ -513,6 +593,47 @@ mod nccl_tests {
             // Poll subprocess exit, not GPU submission ordering. Drop kills both
             // workers on any failure so a blocked NCCL rank cannot outlive a test.
             std::thread::sleep(Duration::from_millis(20));
+        }
+
+        if let Some(model_path) = std::env::var_os(MODEL) {
+            use crate::runner::model::{Qwen3_5ParallelConfig, Qwen3_5ParallelEngine};
+            let model = Qwen3_5ParallelEngine::<bf16>::simulated(
+                std::path::Path::new(&model_path),
+                0,
+                Qwen3_5ParallelConfig {
+                    tp_size: 2,
+                    attention_tp_size: 2,
+                    ep_size: 2,
+                },
+            )
+            .await?;
+            let mut state = model.new_context(16).await?;
+            let tokens = [1, 7, 9, 3, 12, 5, 8];
+            for end in [5, 6, 7] {
+                let (_, expected) = model.step_with_logits(&tokens[..end], &mut state).await?;
+                for rank in 0..2 {
+                    let bytes =
+                        std::fs::read(directory.path().join(format!("rank-{rank}-{end}.f32")))?;
+                    ensure!(
+                        bytes.len() == expected.len() * 4,
+                        "native model logit size differs"
+                    );
+                    let actual: Vec<_> = bytes
+                        .chunks_exact(4)
+                        .map(|value| f32::from_le_bytes(value.try_into().unwrap()))
+                        .collect();
+                    let max = actual
+                        .iter()
+                        .zip(&expected)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0f32, f32::max);
+                    eprintln!("native/model comparison rank={rank}, end={end}, maximum logit difference={max}");
+                    ensure!(
+                        actual == expected,
+                        "native model differs from host-reduction simulation"
+                    );
+                }
+            }
         }
         Ok(())
     }

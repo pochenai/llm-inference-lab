@@ -174,6 +174,13 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
         .await
     }
 
+    #[cfg(test)]
+    pub(super) fn test_collectives(&mut self, collective: Arc<Collective>) {
+        assert!(self.graphs.is_none());
+        self.collective = Some(collective.clone());
+        self.expert_collective = Some(collective);
+    }
+
     pub(super) async fn load_partition(
         path: &Path,
         policy: &Arc<dyn SchedulingPolicy>,

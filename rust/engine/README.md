@@ -1347,10 +1347,36 @@ cargo test --release --offline --manifest-path rust/Cargo.toml -p engine \
   --features nccl nccl_two_processes_share_one_gpu -- --ignored --nocapture
 ```
 
+Setting `LLM_LAB_NCCL_PROBE_MODEL` extends the same probe to whole-model inference:
+
+```bash
+LLM_LAB_NCCL_PROBE_MODEL=/absolute/path/to/Qwen3.5-35B-A3B \
+  cargo test --release --offline --manifest-path rust/Cargo.toml -p engine \
+  --features nccl nccl_two_processes_share_one_gpu -- --ignored --nocapture
+```
+
+Each process loads its TP=2/attention TP=2/EP=2 partition of the checkpoint. A
+warm-only host-reduction collective first compiles kernels and allocates scratch
+for the prefill and decode shapes, so no later JIT or allocation can block a
+stream while its peer waits inside a collective. The rank then swaps in the
+native NCCL collective, runs five-token prefill plus two cached decode steps,
+and writes its logits to disk. The parent compares every logit bitwise against
+the same-layout threaded simulator and extends its deadline to 600 seconds.
+Each rank waits for its peer's completion marker before NCCL teardown: local
+stream completion is not peer completion. Collective workers are resolved by
+communicator-local rank rather than vector position, so a process may own a
+sparse subset of a communicator's members.
+
+On 2026-12-27 this passed with system NCCL 2.32.3 and the actual 35B checkpoint:
+both ranks predicted `16, 9, 220`, and all six rank/step comparisons against the
+simulator had maximum logit difference `0`. This validates whole-model
+multi-process inference on one shared GPU, not physical PCIe/NVLink or network
+transport.
+
 The experimental test fails explicitly with NCCL older than 2.30; a blanket
 `--ignored` run on those hosts needs a newer library or
 `--skip nccl_two_processes_share_one_gpu`. It does not validate physical
-PCIe/NVLink, network transport, or whole-model multi-process inference. See
+PCIe/NVLink or network transport. See
 [NVIDIA's feature constraints](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html#nccl-multi-rank-gpu-enable).
 
 The independent-group revision was validated with stage TP=4 and attention TP=2,
@@ -1358,3 +1384,11 @@ using EP=4 and EP=2. Both the tiny fixture and actual Qwen3.5-35B-A3B produced
 exactly the same logits as the stage TP=2/attention TP=2/EP=2 reference for five-token
 prefill and two cached decode steps. All 25 ordinary Qwen3.5 regression tests also
 passed against system NCCL 2.32.3. Physical four-GPU group execution remains untested.
+
+A full regression re-run on 2026-12-27 passed all 153 ordinary engine tests, all
+15 opt-in tests (the Qwen3.5 tiny fixture plus the real Qwen2.5-0.5B checkpoint),
+the three real-35B parallel tests, and the two-process real-35B NCCL comparison
+above. The real TP=2 counting-prompt sample still matched single-GPU predictions
+`16, 11, 220` with maximum absolute logit errors `0.7504, 0.4614, 0.3867`, and
+TP=2/EP=2 still matched TP=2/EP=1 exactly. Commands and logs are retained under
+the ignored `rust/engine/artifacts/regression-20261227/` directory.
