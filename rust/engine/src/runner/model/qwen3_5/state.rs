@@ -22,7 +22,7 @@ use super::{
 };
 use crate::runner::kv_pool::{KVPool, NaiveContextState, NaiveKVPool};
 
-enum LayerState<T: DType> {
+pub(super) enum LayerState<T: DType> {
     Delta {
         conv: Tensor<T>,
         recurrent: Tensor<f32>,
@@ -39,12 +39,12 @@ enum LayerState<T: DType> {
 /// Exclusive, append-only logical history backed by mutable hybrid state.
 /// Failed/cancelled updates cannot be rolled back without a recurrent snapshot.
 pub struct Qwen3_5Context<T: DType = bf16> {
-    owner: Arc<()>,
-    layers: Vec<LayerState<T>>,
-    history: Vec<u32>,
-    pending: Option<Vec<u32>>,
-    max_seq_len: usize,
-    valid: bool,
+    pub(super) owner: Arc<()>,
+    pub(super) layers: Vec<LayerState<T>>,
+    pub(super) history: Vec<u32>,
+    pub(super) pending: Option<Vec<u32>>,
+    pub(super) max_seq_len: usize,
+    pub(super) valid: bool,
 }
 
 impl<T: DType + DeviceCopy + ElementType> Qwen3_5Context<T> {

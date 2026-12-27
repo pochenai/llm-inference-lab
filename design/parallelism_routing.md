@@ -44,7 +44,7 @@ First implementations may be narrower than the interfaces:
 | Execution | Qwen3.5-35B-A3B single GPU; then TP=2 attention correctness baseline | EP over the same TP rank set; PP only when placement requires it |
 | Ingress | One fixed ingress per domain | More domain replicas, remote forwarding |
 | Role | Unified prefill + decode | Prefill-only and Decode-only domains |
-| PD | Same model namespace, dtype, layout and parallel partition shape; whole-state handoff | Supported layout conversion, unequal widths, chunks/overlap |
+| PD | Same model namespace/dtype and canonical whole-state schema; Qwen head-based conversion across independent rank layouts | Direct shard-to-shard network conversion, other state codecs and chunks/overlap |
 | PD sessions | Full-input stateless requests; persistent sessions stay on Unified owners | D-owned persistent sessions, owner-driven history export and explicit migration |
 | Transfer | One compatible registered transport | Other transports and component-specific codecs |
 
@@ -60,15 +60,24 @@ Build on the existing single-GPU and parallel Runner paths. The end-to-end goal
 is a Prefill Runner exporting committed state to a Decode Runner, which installs
 it and continues greedy streaming generation without recomputing the prompt.
 
+Step 1 (complete model-state snapshots and CPU layout conversion) is implemented;
+see the engine README for API/validation. Transport and Runner P/D roles remain
+pending. The canonical host snapshot is a correctness codec/reference, not a
+mandatory data-plane rendezvous: the region/descriptor boundary below can later
+use source/target head intersections for direct shard-to-shard byte blocks.
+
 Scope for this slice:
 
 - Qwen3.5 BF16, eager execution, whole-state handoff, identical model identity,
-  dtype, state schema and TP/attention-TP/EP configuration at both endpoints.
-  P and D retain independent configurations and execution groups; reject an
-  unsupported pair before allocating or transferring state. Different EP widths
-  need not imply state reshaping, but relaxing the exact-plan restriction needs
-  explicit writer/replica mapping. Different attention widths require state-layout
-  conversion and are outside this slice.
+  dtype and canonical state schema. P and D have independent stage rank counts,
+  attention TP and EP widths. Export assembles unique global state from source
+  rank fragments; import slices/replicates it for the destination's valid layout.
+  GQA uses KV-head intervals; GDN convolution copies Q/K/V blocks separately on
+  every history row, and recurrent matrices follow value heads. Overlapping
+  replicas must match byte-for-byte and are never summed. EP changes expert
+  ownership, not persistent state indexing. This CPU conversion establishes the
+  initial correctness oracle. Keep transport APIs compatible with direct
+  shard-to-shard blocks so a native path need not gather all state on the CPU.
 - Full-input stateless requests first. Existing persistent-session delta traffic
   stays on Unified owners. Default Unified behavior remains available.
 - Start with one fixed P/D pair and one active bulk transfer. Bound pending
@@ -94,10 +103,10 @@ Implementation and commit sequence:
 
 | Step | Change | Acceptance before committing |
 | --- | --- | --- |
-| 1. Complete state export/import | Model/pool-specific snapshot and fresh import APIs; standalone and pooled state, including rank-local shards | Tiny BF16 reference logits match after import and subsequent decode; cover chunked prefill, non-contiguous source/destination slots, owner/schema mismatch and pending/invalid contexts |
+| 1. Complete state export/import | Model/pool-specific snapshot and fresh import APIs; standalone/pooled state and canonical head-based conversion across independent TP/EP layouts | Exact state bytes survive rank-count and attention-width changes; FP32 continuation matches the numerical oracle, BF16 uses recorded tolerances across layouts; cover chunked prefill, fragmented slots, conflicting replicas, schema mismatch and pending/invalid contexts |
 | 2. Transfer boundary and Mooncake TE | Owned buffers, opaque receive descriptors, transfer identity, completion/drain events and one native adapter | Two processes transfer real host-buffer contents through Mooncake TCP; exact bytes, bounded resources, error handling and teardown; deterministic test double covers delayed completion |
 | 3. Runner PD lifecycle | Unified/Prefill/Decode roles, fixed pair routing, asynchronous export/transfer/import events and D-side output | While A's transfer is held, capacity-admitted B completes prefill; D waits for full state visibility, emits A's first prediction exactly once, then decodes with correct EOS/budget and streamed output |
-| 4. End-to-end validation and documentation | Runnable same-host two-process example, TP/EP state coverage, failure tests and measurements | Tiny fixture PD matches Unified for TP=1 and a matching TP=2/EP=2 layout; test capacity rejection, stale/duplicate events, cancellation, disconnects, partial failure and eventual resource recovery; run affected regressions |
+| 4. End-to-end validation and documentation | Runnable same-host two-process example, TP/EP state coverage, failure tests and measurements | Tiny PD covers matching layouts plus P attention-TP1 -> D attention-TP2 and reverse; use FP32 oracle/BF16 tolerances for changed reduction order; test capacity rejection, stale/duplicate events, cancellation, disconnects, partial failure and eventual resource recovery; run affected regressions |
 
 Step 1 snapshots the committed logical prefix, not the maximum reserved capacity.
 Include full-attention K/V, DeltaNet convolution history, FP32 recurrent state,
@@ -163,7 +172,7 @@ loading/prefill/decode peak, together with layouts, pool capacities and workload
 Record transfer bytes/time and TTFT/ITL with their measurement scope; do not infer
 physical multi-GPU or RDMA performance from the shared-GPU tests.
 
-Later work: unequal layouts/resharding, internal attention-DP, PP, same-request
+Later work: direct network shard-to-shard resharding, internal attention-DP, PP, same-request
 chunked transfer/compute overlap, distributed Graph replay and persistent PD-session
 migration each need separate acceptance. The current single-model/parallel Engine
 split does not need to be refactored before this slice.

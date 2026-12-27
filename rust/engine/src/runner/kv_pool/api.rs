@@ -213,6 +213,29 @@ impl<P: KVPool> KVContext<P> {
         })
     }
 
+    /// A model-specific importer has installed fresh backend state and proved GPU
+    /// visibility. This does not manufacture completion of a local append.
+    pub(in crate::runner) fn from_imported(
+        pool: Arc<P>,
+        state: P::ContextState,
+        ready_len: usize,
+    ) -> ContextResult<Self> {
+        if ready_len == 0 || ready_len > pool.max_seq_len() {
+            pool.release_state(state);
+            return Err(KVContextError::CapacityExceeded);
+        }
+        Ok(Self {
+            pool,
+            state: Some(state),
+            ready_len,
+            pending_ends: VecDeque::new(),
+        })
+    }
+
+    pub(in crate::runner) fn pool(&self) -> &Arc<P> {
+        &self.pool
+    }
+
     /// Transfer only completed private KV; no pending append may be published.
     pub(crate) fn take_prefix(&mut self, positions: Range<usize>) -> ContextResult<P::PrefixState> {
         if self.state.is_none()

@@ -1446,3 +1446,101 @@ above. The real TP=2 counting-prompt sample still matched single-GPU predictions
 `16, 11, 220` with maximum absolute logit errors `0.7504, 0.4614, 0.3867`, and
 TP=2/EP=2 still matched TP=2/EP=1 exactly. Commands and logs are retained under
 the ignored `rust/engine/artifacts/regression-20261227/` directory.
+
+### Qwen3.5 complete state snapshots
+
+`Qwen3_5Engine` and `Qwen3_5ParallelEngine` expose `export_state`/`import_state`
+for standalone contexts and `export_pooled_state`/`import_pooled_state` for Runner
+pool contexts. They use the same immutable `Arc<Qwen3_5Snapshot>` host object.
+It contains exactly the committed prefix's K/V, all three convolution-history
+rows, FP32 DeltaNet recurrent matrices, token history, model config, dtype and
+schema metadata. `byte_len()` counts tensor bytes, excluding host metadata.
+No weights, source GPU pointers, engine owners or physical slot IDs are copied.
+
+Both endpoints explicitly supply the existing `CacheNamespace`. The caller must
+assign different namespaces to incompatible weights/model revisions, adapters or
+input semantics; matching shapes/configs alone cannot identify the checkpoint.
+Import validates namespace, config, dtype, version, components, shapes, lengths
+and destination capacity before touching destination state.
+
+Source and destination rank counts need not match. Export reconstructs canonical
+global state, verifying complete head coverage and byte-identical overlapping
+replicas. GQA K/V is mapped per token/head; GDN convolution's packed Q/K/V blocks
+are mapped independently on each history row. FP32 recurrent matrices follow
+value heads. Import then slices/replicates these arrays for the destination's
+valid attention width; EP only affects weight ownership. This supports, for
+example, stage2/attention2/EP2 -> stage4/attention2/EP4 and attention1 <-> attention2.
+It uses extra CPU copies; it is not a direct shard-to-shard network transport.
+
+The mapping follows SGLang's [head slices](../../../sglang/python/sglang/srt/disaggregation/common/staging_buffer.py)
+and [GDN Q/K/V block conversion](../../../sglang/python/sglang/srt/disaggregation/utils.py).
+Replicated state is selected/checked, never added. Source fragments that disagree
+on history or overlapping bytes are rejected. Pooled export gathers logical rows
+from fragmented slots; import reserves fresh local slots and rebuilds mappings.
+Logical history is installed only after all required H2D copies complete, through
+a dedicated import constructor rather than a fake local append commit.
+
+```rust,ignore
+// P and D were loaded independently, possibly with different TP/EP layouts.
+let namespace = CacheNamespace(42); // immutable checkpoint/semantics identity
+let (first, _) = p.step_with_logits(&history, &mut p_context).await?;
+let snapshot = p.export_state(&mut p_context, namespace).await?;
+let mut d_context = d.import_state(&snapshot, namespace, max_seq_len).await?;
+history.push(first); // predicted token is not yet part of computed state
+let (second, _) = d.step_with_logits(&history, &mut d_context).await?;
+```
+
+Successful export leaves the source independently usable; pending/invalid/empty
+contexts cannot export. Cancellation during export invalidates the source, and
+GPU submission owners retain the D2H buffers through completion. Failed/cancelled
+imports never publish a runnable context and release reservations only after
+in-flight access drains. Parallel execution admission covers local copying and
+assembly only; the returned host snapshot owns no domain execution guard.
+
+The GPU tests accept the existing tiny checkpoint. The BF16 complete round-trip
+test also accepts the real 35B checkpoint; it uses one loaded real model and fresh
+contexts to avoid duplicating full model weights on this GPU. FP32 and heterogeneous
+GPU oracles require the tiny fixture. Pure CPU geometry tests cover attention
+TP1/2/4, replicated Q/K/KV heads and independent stage/EP widths.
+
+```bash
+QWEN35_TEST_MODEL=/absolute/path/to/tiny \
+  cargo test --release --offline --manifest-path rust/Cargo.toml -p engine \
+  --features nccl snapshot -- --include-ignored --nocapture
+```
+
+Snapshot bytes round-trip exactly. Continuation on the same layout is checked
+bitwise; changing TP changes floating-point reduction order, so the heterogeneous
+FP32 oracle checks max logit error below `1e-4`, and the tiny BF16 oracle checks
+relative logit RMS below 2%. This does not promise universal greedy parity across
+BF16 layouts. This step adds model-state conversion only: cross-process transfer,
+generation budgets/first-token emission metadata, Runner P/D roles and the required
+asynchronous A-transfer/B-prefill scheduling test belong to the subsequent steps.
+
+Validation on 2026-12-27 passed 156 ordinary engine tests, four compile-fail doc
+tests, all eight snapshot tests (three CPU geometry/metadata tests and five tiny
+GPU tests), and the real-35B BF16 complete round-trip test. Tiny GPU tests cover
+all source/destination combinations of stage/attention/EP `(1,1,1)`, `(2,2,2)` and
+`(4,2,4)`, including pooled state. Across 18 teacher-forced comparisons per dtype,
+FP32 maximum absolute logit error was `4.4703484e-7`; tiny BF16 maximum error was
+`0`. CPU tests independently check real TP4 head offsets and reject conflicting
+replicas. Gate tests hold GPU copies pending and verify cancelled export validity.
+H2D uses retained pinned staging; pageable sources must not turn a gated async
+submission into a blocking host wait. Cold allocation/JIT remains separate from
+the warmed ordering proof.
+
+The actual 35B test used one loaded BF16 text model, five-token committed state,
+two cached decode steps, source standalone capacity 8, destination capacity 16,
+and two pools with 24 slots/three rows each. Complete snapshot tensor data was
+64,491,520 bytes (61.50 MiB). State bytes and same-layout continuation logits were
+bitwise equal. It does not validate two simultaneously resident real-model PD
+instances or heterogeneous real-model GPU execution.
+
+`nvidia-smi` sampling every 100 ms recorded 912 device-memory samples on the
+RTX 6000D (85,651 MiB total, driver 595.71.05): idle baseline 0 MiB, first
+post-load sample 66,583 MiB (65.02 GiB), and overall sampled peak 67,223 MiB
+(65.65 GiB). This includes this short-sequence snapshot stress test's multiple
+live contexts/pools; it is not the memory budget for long inputs, large batches,
+Graph mode, or a physical multi-GPU layout. Sampling can miss brief peaks.
+Commands, raw tests, phase markers and memory CSV are retained under the ignored
+`rust/engine/artifacts/state-snapshot-20261227/` directory.

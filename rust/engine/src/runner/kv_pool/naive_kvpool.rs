@@ -12,7 +12,7 @@ use cutile::{
     api,
     core::ElementType,
     cuda_core::DeviceCopy,
-    tensor::{Tensor, TensorView},
+    tensor::{PartitionMut, Tensor, TensorView},
     tile_kernel::TileKernel,
     DType,
 };
@@ -332,6 +332,41 @@ impl<T: DType> NaiveWriteView<'_, T> {
 }
 
 impl<T: DType + DeviceCopy + ElementType> NaiveKVPool<T> {
+    /// Pack logical KV positions into contiguous, row-major tensors. Read leases
+    /// remain retained until the submission completes, independent of the view.
+    pub(in crate::runner) unsafe fn gather_layer(
+        &self,
+        state: &NaiveContextState,
+        layer: usize,
+        positions: Range<usize>,
+        exec: &ExecutionContext,
+    ) -> Result<(Tensor<T>, Tensor<T>)> {
+        let view = self.read_view(state, layer, positions)?;
+        view.retain(exec)?;
+        let rows = view.positions().len();
+        let width = view.head_dim();
+        let mut k = api::zeros(&[rows, width]).execute(exec)?;
+        let mut v = api::zeros(&[rows, width]).execute(exec)?;
+        let (source_k, source_v, table) = view.tensors();
+        kernels::gather(
+            (&mut k).partition([STORE_TOKENS_PER_TILE, width]),
+            (&mut v).partition([STORE_TOKENS_PER_TILE, width]),
+            source_k,
+            source_v,
+            table,
+            view.row() as i32,
+            view.positions().start as i32,
+            rows as i32,
+        )
+        .generics(vec![
+            T::DTYPE.to_string(),
+            STORE_TOKENS_PER_TILE.to_string(),
+            width.to_string(),
+        ])
+        .execute(exec)?;
+        Ok((k, v))
+    }
+
     /// Allocate backing buffers once; requests subsequently reserve rows and slots.
     pub async fn new(
         config: NaiveKVPoolConfig,
@@ -807,6 +842,71 @@ impl<T: DType + DeviceCopy + ElementType> KVPool for NaiveKVPool<T> {
 #[cutile::module]
 mod kernels {
     use cutile::core::*;
+
+    /// Inverse of store: gather only the requested logical rows, never pool capacity.
+    #[cutile::entry()]
+    pub(super) unsafe fn gather<T: ElementType, const B: i32, const D: i32>(
+        out_k: &mut Tensor<T, { [B, D] }>,
+        out_v: &mut Tensor<T, { [B, D] }>,
+        cache_k: &Tensor<T, { [-1, D] }>,
+        cache_v: &Tensor<T, { [-1, D] }>,
+        table: &Tensor<i32, { [-1, -1] }>,
+        row: i32,
+        start: i32,
+        count: i32,
+    ) {
+        let local: Tile<i32, { [B] }> = iota(shape![B]);
+        let indices = local + (program_id(0) * B).broadcast(shape![B]);
+        let valid = lt_tile(indices, count.broadcast(shape![B]));
+        let base: PointerTile<*const i32, { [] }> = pointer_to_tile(table.as_ptr());
+        let base: PointerTile<*const i32, { [] }> = base.offset(row * table.shape()[1] + start);
+        let base: PointerTile<*const i32, { [1] }> = base.reshape(shape![1]);
+        let base: PointerTile<*const i32, { [B] }> = base.broadcast(shape![B]);
+        let table_ptrs = base.offset_tile(indices);
+        let (slots, _token): (Tile<i32, { [B] }>, Token) = load_ptr_tko(
+            table_ptrs,
+            ordering::Weak,
+            None::<scope::TileBlock>,
+            Some(valid),
+            Some(0i32),
+            None,
+            Latency::<1>,
+        );
+        let columns: Tile<i32, { [D] }> = iota(shape![D]);
+        let offsets = (slots * D.broadcast(shape![B]))
+            .reshape(shape![B, 1])
+            .broadcast(shape![B, D])
+            + columns.reshape(shape![1, D]).broadcast(shape![B, D]);
+        let mask = valid.reshape(shape![B, 1]).broadcast(shape![B, D]);
+        let kp: PointerTile<*const T, { [] }> = pointer_to_tile(cache_k.as_ptr());
+        let kp: PointerTile<*const T, { [1, 1] }> = kp.reshape(shape![1, 1]);
+        let kp: PointerTile<*const T, { [B, D] }> = kp.broadcast(shape![B, D]);
+        let kp: PointerTile<*const T, { [B, D] }> = kp.offset_tile(offsets);
+        let vp: PointerTile<*const T, { [] }> = pointer_to_tile(cache_v.as_ptr());
+        let vp: PointerTile<*const T, { [1, 1] }> = vp.reshape(shape![1, 1]);
+        let vp: PointerTile<*const T, { [B, D] }> = vp.broadcast(shape![B, D]);
+        let vp: PointerTile<*const T, { [B, D] }> = vp.offset_tile(offsets);
+        let (keys, _token): (Tile<T, { [B, D] }>, Token) = load_ptr_tko(
+            kp,
+            ordering::Weak,
+            None::<scope::TileBlock>,
+            Some(mask),
+            None::<T>,
+            None,
+            Latency::<1>,
+        );
+        let (values, _token): (Tile<T, { [B, D] }>, Token) = load_ptr_tko(
+            vp,
+            ordering::Weak,
+            None::<scope::TileBlock>,
+            Some(mask),
+            None::<T>,
+            None,
+            Latency::<1>,
+        );
+        out_k.store(keys);
+        out_v.store(values);
+    }
 
     /// Write slot_table[row, start+i] = slots[i], B entries per tile program.
     /// The table is flat in GPU memory: element offset = row * cols + start + i.

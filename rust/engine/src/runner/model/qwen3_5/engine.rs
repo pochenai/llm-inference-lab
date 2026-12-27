@@ -135,7 +135,7 @@ struct SharedMoeBuffers<T: DType> {
 pub struct Qwen3_5Engine<T: DType = bf16> {
     config: Qwen3_5Config,
     local_config: Qwen3_5Config,
-    partition: Partition,
+    pub(super) partition: Partition,
     collective: Option<Arc<Collective>>,
     expert_collective: Option<Arc<Collective>>,
     tokenizer: Tokenizer,
@@ -154,6 +154,7 @@ pub struct Qwen3_5Engine<T: DType = bf16> {
     uploads: Arc<crate::runner::upload::UploadPool<u32>>,
     readbacks: crate::runner::model::readback::ReadbackCache<f32>,
     token_readbacks: crate::runner::model::readback::ReadbackCache<i32>,
+    pub(super) state_readbacks: crate::runner::model::readback::ReadbackCache<u8>,
 }
 
 impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
@@ -419,6 +420,7 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
             uploads: Arc::default(),
             readbacks: Default::default(),
             token_readbacks: Default::default(),
+            state_readbacks: Default::default(),
         })
     }
 

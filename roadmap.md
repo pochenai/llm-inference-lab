@@ -307,7 +307,7 @@ GPUs. Multi-GPU and PD experiments require the corresponding GPU allocation.
 | --- | --- | --- |
 | W10 | Qwen3.5-35B-A3B BF16 text engine and single-GPU Runner | Done; random sampling is an optional TODO outside acceptance |
 | W11 | Execution domains, model parallelism and replica routing | In progress; TP/EP local Runner integration and rank-local pooled state implemented; physical multi-GPU validation pending |
-| W12 | PD disaggregation and whole-state handoff | Planned after W11; homogeneous layout/partition shape, CPU staging and TCP first, completion and safe cleanup |
+| W12 | PD disaggregation and whole-state handoff | In progress; complete-state round-trip and head-based TP/EP conversion implemented; Runner P/D roles and real transport pending |
 | W13 | Official Qwen3.5-35B-A3B-FP8 execution | Planned; block scales, dynamic activation quantization and memory/quality/performance against BF16 |
 | W14 | Speculative decoding | Planned; one draft/verify path, state rollback and measured net benefit |
 | W15 | Hierarchical KV/model-state caching | Planned; bounded GPU/CPU tiers, eviction/reload and recompute comparison |
@@ -1049,19 +1049,26 @@ References: [NCCL collectives](https://docs.nvidia.com/deeplearning/nccl/user-gu
 
 #### W12: PD disaggregation and whole-state handoff
 
+Step 1 is implemented: standalone/pooled Qwen3.5 snapshots, canonical head-based
+conversion across source/destination rank counts, and fresh-state installation
+after GPU visibility. See the [snapshot validation and memory record](rust/engine/README.md#qwen35-complete-state-snapshots).
+The next step is the replaceable transport adapter; Runner P/D roles follow it.
+
 - Follow the [minimal PD implementation plan](design/parallelism_routing.md#current-task-minimal-qwen35-pd):
   complete-state export/import first, then a replaceable transfer boundary with
   one Mooncake TE adapter, Runner P/D roles, and end-to-end validation. Initially
   use GPU-to-CPU staging, Mooncake TCP between processes, and CPU-to-GPU import.
   NIXL is a later replacement candidate, not another required implementation.
-- First implement BF16 PD using the specification's same-model, same-dtype, same-layout
-  and same logical partition-shape path. FP8 PD is a later regression after W13. Transfer the whole committed model state directly
-  between P/D domains; keep routing metadata separate from tensor transport.
+- First implement BF16 PD with the same model, dtype and canonical state schema.
+  Support different P/D stage, attention-TP and EP widths through CPU head-based
+  state assembly/repartitioning. FP8 PD is a later regression after W13. Transfer
+  whole committed model state; keep routing metadata separate from tensor transport.
 - Include tokens/positions, sampling progress and the target's recurrent components
   where applicable. Preserve leases until transfer and destination GPU visibility
   complete. Existing delta-only sessions stay with their Unified owner in v1.
-- Homogeneous PD is required; heterogeneous resharding, partial transfer/compute
-  overlap and live session migration are later capabilities.
+- Canonical state conversion across supported Qwen layouts is required. Direct
+  shard-to-shard network resharding, same-request partial transfer/compute overlap
+  and live session migration are later capabilities.
 
 **Acceptance**
 

@@ -22,14 +22,14 @@ type Result<T> = std::result::Result<T, KVPoolError>;
 
 /// Aggregate admission and accounting; physical KV/recurrent storage stays rank-local.
 pub struct Qwen3_5ParallelStatePool<T: DType = bf16> {
-    domain: Arc<Collective>,
-    owner: Arc<()>,
-    ranks: Vec<Arc<Qwen3_5StatePool<T>>>,
+    pub(super) domain: Arc<Collective>,
+    pub(super) owner: Arc<()>,
+    pub(super) ranks: Vec<Arc<Qwen3_5StatePool<T>>>,
 }
 
 pub struct Qwen3_5ParallelSessionState<T: WeightElement + ElementType = bf16> {
     pub(super) domain: Arc<Collective>,
-    owner: Arc<()>,
+    pub(super) owner: Arc<()>,
     pub(super) ranks: Vec<KVContext<Qwen3_5StatePool<T>>>,
 }
 

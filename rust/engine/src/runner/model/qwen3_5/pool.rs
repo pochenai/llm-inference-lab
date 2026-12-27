@@ -33,17 +33,17 @@ type Result<T> = std::result::Result<T, KVPoolError>;
 
 /// Token-granular GQA slots plus fixed-size, exclusive DeltaNet state per session.
 pub struct Qwen3_5StatePool<T: DType = bf16> {
-    owner: Arc<()>,
-    kv: Arc<NaiveKVPool<T>>,
+    pub(super) owner: Arc<()>,
+    pub(super) kv: Arc<NaiveKVPool<T>>,
     config: Qwen3_5TextConfig,
     recurrent_bytes: usize,
     initialized: Arc<AtomicUsize>,
 }
 
 pub struct Qwen3_5SessionState<T: DType = bf16> {
-    owner: Arc<()>,
-    kv: NaiveContextState,
-    context: Option<Qwen3_5Context<T>>,
+    pub(super) owner: Arc<()>,
+    pub(super) kv: NaiveContextState,
+    pub(super) context: Option<Qwen3_5Context<T>>,
     initialized: Arc<AtomicUsize>,
 }
 

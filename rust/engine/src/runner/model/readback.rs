@@ -112,8 +112,48 @@ impl<T: DeviceCopy + DType> ReadbackCache<T> {
         exec: &ExecutionContext,
     ) -> Result<Readback<T>, DeviceError> {
         let count = tensor.borrow().size();
+        self.enqueue_prefix(tensor, count, exec)
+    }
+
+    /// Read only a contiguous logical prefix, retaining the entire source owner.
+    pub(super) unsafe fn enqueue_prefix(
+        &self,
+        tensor: impl Borrow<Tensor<T>> + Send + 'static,
+        count: usize,
+        exec: &ExecutionContext,
+    ) -> Result<Readback<T>, DeviceError> {
+        if count > tensor.borrow().size() {
+            return Err(DeviceError::Anyhow("readback prefix exceeds tensor".into()));
+        }
         let source = tensor.borrow().device_pointer().cu_deviceptr();
-        let output = {
+        let output = self.buffer(count, exec)?;
+        exec.retain(tensor)?;
+        exec.retain(output.clone())?;
+        memcpy_dtoh_async(
+            output.as_ptr().cast_mut(),
+            source,
+            count,
+            exec.get_cuda_stream(),
+        )?;
+        Ok(output)
+    }
+
+    /// Stage an immutable H2D source in a cache-exclusive pinned buffer. Pageable
+    /// Vec sources can block CUDA submission while earlier stream work is pending.
+    pub(super) unsafe fn stage_host(
+        &self,
+        data: &[T],
+        exec: &ExecutionContext,
+    ) -> Result<Readback<T>, DeviceError> {
+        let output = self.buffer(data.len(), exec)?;
+        // buffer() grants exclusive reuse; no GPU or CPU reader owns this entry.
+        std::ptr::copy_nonoverlapping(data.as_ptr(), output.as_ptr().cast_mut(), data.len());
+        exec.retain(output.clone())?;
+        Ok(output)
+    }
+
+    fn buffer(&self, count: usize, exec: &ExecutionContext) -> Result<Readback<T>, DeviceError> {
+        Ok({
             let mut idle = self.buffers.lock().unwrap();
             // Reuse only a matching length/device with exclusive cache ownership; GPU/CPU users prevent reuse.
             if let Some(buffer) = idle.iter_mut().find_map(|entry| {
@@ -137,16 +177,7 @@ impl<T: DeviceCopy + DType> ReadbackCache<T> {
                 // If every entry still has a GPU/CPU user, use this buffer without caching it.
                 buffer
             }
-        };
-        exec.retain(tensor)?;
-        exec.retain(output.clone())?;
-        memcpy_dtoh_async(
-            output.as_ptr().cast_mut(),
-            source,
-            count,
-            exec.get_cuda_stream(),
-        )?;
-        Ok(output)
+        })
     }
 }
 

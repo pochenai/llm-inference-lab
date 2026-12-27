@@ -37,7 +37,7 @@ pub enum Qwen3_5RopeType {
     Default,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Qwen3_5Config {
     pub model_type: Qwen3_5ModelType,
     pub tie_word_embeddings: bool,
@@ -46,7 +46,7 @@ pub struct Qwen3_5Config {
     quantization_config: Option<serde_json::Value>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Qwen3_5TextConfig {
     pub model_type: Qwen3_5ModelType,
     pub vocab_size: usize,
@@ -76,7 +76,7 @@ pub struct Qwen3_5TextConfig {
     pub dtype: Qwen3_5Dtype,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct RopeParameters {
     pub rope_type: Qwen3_5RopeType,
     pub rope_theta: f32,

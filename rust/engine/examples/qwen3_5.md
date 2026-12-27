@@ -48,8 +48,8 @@ KV storage; their model layer IDs map to compact pool layer IDs. DeltaNet
 convolution/recurrent buffers have fixed size per session, are initialized on
 first forward and released with the context. MoE weights remain engine-owned.
 The pool delegates admission, slot mapping, K/V views and in-flight slot leases
-to NaiveKVPool. Prefix caching is rejected during Runner construction because
-recurrent state snapshots are not implemented.
+to NaiveKVPool. Prefix caching is rejected during Runner construction: complete
+state snapshots do not provide arbitrary reusable/splittable recurrent prefixes.
 
 Models do not receive mutable session metadata. The optional `ExecutionStatePool`
 extension supplies a backend-specific `ExecutionView` for an already pending
@@ -93,6 +93,12 @@ packed batches and GPU sampling were subsequent work at this standalone-baseline
 stage. The W10 BF16 greedy text-engine and single-GPU Runner milestone is now
 complete; random sampling is a deferred optional TODO outside W10 acceptance. See the
 [current engine status](../../../README.md#advanced-modern-models-and-distributed-inference-w10w16).
+
+Complete committed-state export/import is implemented for standalone, pooled
+and parallel contexts. Source and destination may use different supported rank,
+attention-TP and EP widths; canonical host state is assembled by global heads and
+repartitioned for import. See the [snapshot guide](../README.md#qwen35-complete-state-snapshots).
+This does not yet add network transfer or Runner P/D roles.
 
 This is a correctness baseline: prefill uses sequential DeltaNet recurrence,
 attention scans causal history, and selected-expert projections use direct FP32

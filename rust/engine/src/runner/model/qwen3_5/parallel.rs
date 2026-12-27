@@ -77,7 +77,7 @@ impl Groups {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Partition {
     pub size: usize,
     pub attention_size: usize,
@@ -147,12 +147,12 @@ impl Partition {
         }
     }
 
-    fn range(self, width: usize) -> Range<usize> {
+    pub(super) fn range(self, width: usize) -> Range<usize> {
         let local = width / self.attention_size;
         self.attention_rank() * local..(self.attention_rank() + 1) * local
     }
 
-    fn key_range(self, heads: usize, dim: usize) -> Range<usize> {
+    pub(super) fn key_range(self, heads: usize, dim: usize) -> Range<usize> {
         let count = (heads / self.attention_size).max(1);
         let first = if heads >= self.attention_size {
             self.attention_rank() * count
@@ -293,9 +293,9 @@ pub struct Qwen3_5ParallelEngine<T: DType = bf16> {
 }
 
 pub struct Qwen3_5ParallelContext<T: DType = bf16> {
-    states: Vec<Qwen3_5Context<T>>,
-    owner: Arc<Collective>,
-    valid: bool,
+    pub(super) states: Vec<Qwen3_5Context<T>>,
+    pub(super) owner: Arc<Collective>,
+    pub(super) valid: bool,
 }
 
 impl<T: DType + cutile::cuda_core::DeviceCopy + ElementType> Qwen3_5ParallelContext<T> {

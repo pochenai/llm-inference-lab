@@ -45,7 +45,7 @@ GPUs. Multi-GPU and PD experiments require the corresponding GPU allocation.
 | --- | --- | --- |
 | 10 | [Qwen3.5-35B-A3B BF16 text engine](rust/engine/examples/qwen3_5.md), target-specific state/operators, and single-GPU Runner | ✅ Done; random sampling is an optional TODO |
 | 11 | Execution domains, model parallelism and replica routing | 🚧 TP/EP integrated with local Runner and rank-local pools; physical multi-GPU and cross-node validation pending |
-| 12 | Prefill/decode disaggregation and whole-state handoff | ⬜ Planned next; complete-state round-trip first, then Runner PD with a replaceable Mooncake TE backend using TCP |
+| 12 | Prefill/decode disaggregation and whole-state handoff | 🚧 Complete-state snapshots and TP/EP layout conversion implemented; Runner PD and replaceable transport pending |
 | 13 | Official Qwen3.5-35B-A3B-FP8 execution | ⬜ Planned; block scales, dynamic activation quantization, memory/quality/performance validation |
 | 14 | Speculative decoding | ⬜ Planned; one draft/verify path with state rollback |
 | 15 | Hierarchical KV/model-state caching | ⬜ Planned; bounded GPU/CPU residency, eviction and reload |
@@ -73,8 +73,9 @@ against this baseline; INT4/AWQ/GGUF support is optional. FP8 alone does not mak
 - Qwen3.5 TP/EP now uses Runner batching, sessions and streaming with rank-local
   pooled state, eager serial session execution and host feedback. TP/EP widths
   remain startup parameters; distributed CUDA Graph support needs separate validation.
-  Next: implement PD export/transfer/import of KV and recurrent state, initially
-  with identical model, dtype and TP/EP layout, CPU staging and Mooncake TCP behind
+  Complete-state snapshots now support CPU repartitioning across independent
+  source/destination TP/EP layouts. Next: connect Runner P/D roles and real
+  cross-process transport for the same model/dtype, with Mooncake behind
   a replaceable transfer interface. See the
   [PD implementation plan](design/parallelism_routing.md#current-task-minimal-qwen35-pd) and
   [parallel validation record](rust/engine/README.md#qwen35-tensor-and-expert-parallel-correctness-baseline).
