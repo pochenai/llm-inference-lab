@@ -53,6 +53,125 @@ Unsupported plans fail before expensive execution or transfer. No silent fallbac
 changes model/state semantics. Different P/D physical GPU IDs are expected even
 when the first implementation requires identical logical partition shapes.
 
+### Current task: minimal Qwen3.5 PD
+
+This is the next implementation slice, not a claim of working PD support.
+Build on the existing single-GPU and parallel Runner paths. The end-to-end goal
+is a Prefill Runner exporting committed state to a Decode Runner, which installs
+it and continues greedy streaming generation without recomputing the prompt.
+
+Scope for this slice:
+
+- Qwen3.5 BF16, eager execution, whole-state handoff, identical model identity,
+  dtype, state schema and TP/attention-TP/EP configuration at both endpoints.
+  P and D retain independent configurations and execution groups; reject an
+  unsupported pair before allocating or transferring state. Different EP widths
+  need not imply state reshaping, but relaxing the exact-plan restriction needs
+  explicit writer/replica mapping. Different attention widths require state-layout
+  conversion and are outside this slice.
+- Full-input stateless requests first. Existing persistent-session delta traffic
+  stays on Unified owners. Default Unified behavior remains available.
+- Start with one fixed P/D pair and one active bulk transfer. Bound pending
+  exports/bytes and cleanup ownership separately; a limit of one active transfer
+  must not become a limit of one request across the whole Prefill Runner.
+  With capacity reserved, another request must be able to prefill while a
+  completed request waits for transfer. These are request-level dependencies,
+  not a P/D-wide barrier on each decode.
+- Tentatively choose Mooncake Transfer Engine as the one real backend, initially
+  its host-memory TCP transport. Its official Rust crate wraps a C ABI and has a
+  TCP smoke-test path. Confirm the choice with a native Rust build and actual
+  two-process host-buffer transfer before expanding backend integration; a
+  source-level comparison alone does not establish integration effort. Use it
+  behind our small `TransferBackend` boundary, with optional native dependencies.
+  NIXL also has official Rust bindings and remains a replacement candidate,
+  not a second backend to implement in this slice. A controlled
+  in-process transport is only a test double for completion/failure ordering.
+- RDMA, Soft-RoCE and GPUDirect validation depend on the host exposing suitable
+  devices and drivers; their absence does not block CPU-buffer transport or the
+  PD correctness proof. A passing TCP test is not an RDMA performance result.
+
+Implementation and commit sequence:
+
+| Step | Change | Acceptance before committing |
+| --- | --- | --- |
+| 1. Complete state export/import | Model/pool-specific snapshot and fresh import APIs; standalone and pooled state, including rank-local shards | Tiny BF16 reference logits match after import and subsequent decode; cover chunked prefill, non-contiguous source/destination slots, owner/schema mismatch and pending/invalid contexts |
+| 2. Transfer boundary and Mooncake TE | Owned buffers, opaque receive descriptors, transfer identity, completion/drain events and one native adapter | Two processes transfer real host-buffer contents through Mooncake TCP; exact bytes, bounded resources, error handling and teardown; deterministic test double covers delayed completion |
+| 3. Runner PD lifecycle | Unified/Prefill/Decode roles, fixed pair routing, asynchronous export/transfer/import events and D-side output | While A's transfer is held, capacity-admitted B completes prefill; D waits for full state visibility, emits A's first prediction exactly once, then decodes with correct EOS/budget and streamed output |
+| 4. End-to-end validation and documentation | Runnable same-host two-process example, TP/EP state coverage, failure tests and measurements | Tiny fixture PD matches Unified for TP=1 and a matching TP=2/EP=2 layout; test capacity rejection, stale/duplicate events, cancellation, disconnects, partial failure and eventual resource recovery; run affected regressions |
+
+Step 1 snapshots the committed logical prefix, not the maximum reserved capacity.
+Include full-attention K/V, DeltaNet convolution history, FP32 recurrent state,
+token history/positions and generation progress. Store component dtype, shape,
+layer/shard identity and layout version, with validated lengths and byte bounds.
+Import allocates destination-owned slots and mappings; source SlotIds, CUDA
+pointers and engine owner handles are never installed into a destination.
+Keep these first methods concrete/private to Qwen3.5 rather than requiring a new
+serialization trait on every model or KVPool. Import installation is distinct
+from a local append's `commit_append()`.
+
+The small API surface is the subset of section 6 needed for:
+
+```text
+export_committed -> OwnedExport
+reserve_import   -> ReservedImport + ReceiveDescriptor
+submit_export    -> TransferTicket
+finish_import    -> ReadyImport
+install_import  -> runnable Decode request
+```
+
+The PD layer owns manifests, reservations, phase transitions and model progress.
+The replaceable backend owns buffer registration, byte movement and evidence
+that its reads/writes have completed or drained. Keep backend handles inside
+opaque descriptors; Mooncake types do not enter model snapshots or Runner
+scheduling. D's state adapter establishes GPU visibility before `ReadyImport`.
+Transport completion alone cannot make a request runnable. Source-read drainage
+and destination-import acknowledgement are separate conditions; timeout alone
+authorizes neither source-buffer release nor reuse of a writable destination.
+
+**Required v1 property: request-local freezing and asynchronous handoff.**
+Freezing A prevents mutation/reuse of A's state; it does not stop the Prefill
+Runner from receiving, admitting or computing unrelated requests with available
+capacity. The event loop must keep processing ingress, runnable batches and
+completion/failure events while A waits for a receiver, transport completion or
+import acknowledgement. Backend waits run as background progress/tasks; an async
+function signature alone is not sufficient. Do not hold the domain execution
+admission guard, a global session lock or mutable session/context borrows across
+that network wait. Transfer entries own A's immutable leases or host snapshot.
+Normal GPU stream ordering and genuine resource backpressure still apply.
+
+Configure the first test with one active transfer and capacity for at least one
+additional prefill/pending export. Hold A's transfer completion with a controlled
+transport, then admit B and require B's GPU prefill to finish before releasing A.
+While held, A must not become decodable or lose its retained source resources.
+Release A and verify both requests finish with correct output and eventual
+resource recovery. Control network events explicitly; use GPU Gates only for GPU
+boundaries, with no sleep/elapsed-time assertion as proof of concurrency. The
+same scheduling path must serve the native backend; test backend progress and
+failure cleanup during the actual Mooncake TCP integration as well.
+
+Preserve the first-prediction boundary from section 6: after P prefill,
+`ready_len = prompt_len` and `history_len = prompt_len + 1`. D emits that first
+prediction once, accounts for it in the output budget, and handles EOS/exhausted
+budgets without another forward. Zero-output requests skip handoff.
+
+Validation starts with the tiny fixture so two processes fit on the current GPU.
+For the real 35B checkpoint, validate snapshot round-trip with one loaded model
+and fresh contexts on the current host; a full two-instance PD test needs enough
+memory for both execution domains. Collect timestamped `nvidia-smi` samples per
+physical GPU during the next real run: idle baseline, post-load usage and sampled
+loading/prefill/decode peak, together with layouts, pool capacities and workload.
+Record transfer bytes/time and TTFT/ITL with their measurement scope; do not infer
+physical multi-GPU or RDMA performance from the shared-GPU tests.
+
+Later work: unequal layouts/resharding, internal attention-DP, PP, same-request
+chunked transfer/compute overlap, distributed Graph replay and persistent PD-session
+migration each need separate acceptance. The current single-model/parallel Engine
+split does not need to be refactored before this slice.
+Overlapping A's whole-state transfer with B's prefill is required in v1, not this
+later same-request chunking optimization.
+
+Backend reference: [Mooncake Transfer Engine Rust API](https://github.com/kvcache-ai/Mooncake/blob/main/docs/source/api-reference/rust/transfer-engine.md).
+
 ### SGLang feature mapping and planned scope
 
 This list names the relevant features and their intended scope here. It is not
@@ -845,7 +964,9 @@ Implementation acceptance, in order:
    Unified path, including the first token, EOS and token budget. Verify eventual
    slot/pin recovery, while retained prefix-cache ownership remains valid.
 4. Delay one rank/transfer deterministically; no early decode, prefix publication,
-   release or false client completion. Reuse the Gate pattern from AGENTS.md where
+   release or false client completion. Hold A's transfer and require another
+   capacity-admitted request B to complete prefill before releasing A; request-local
+   freezing must not serialize the Prefill Runner behind the network. Reuse the Gate pattern from AGENTS.md where
    the boundary is a CUDA stream; network completion needs an equivalent controlled
    transport test double, not a sleep or a Gate presented as a network API.
 5. Inject capacity rejection, wrong schema, partial dispatch failure, stale events,

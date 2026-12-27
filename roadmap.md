@@ -1049,9 +1049,11 @@ References: [NCCL collectives](https://docs.nvidia.com/deeplearning/nccl/user-gu
 
 #### W12: PD disaggregation and whole-state handoff
 
-- Build the first learning implementation with GPU-to-CPU staging, TCP between
-  processes, and CPU-to-GPU import. Keep model-state handoff separate from the
-  byte-transfer backend; NIXL/Mooncake integration can follow this working baseline.
+- Follow the [minimal PD implementation plan](design/parallelism_routing.md#current-task-minimal-qwen35-pd):
+  complete-state export/import first, then a replaceable transfer boundary with
+  one Mooncake TE adapter, Runner P/D roles, and end-to-end validation. Initially
+  use GPU-to-CPU staging, Mooncake TCP between processes, and CPU-to-GPU import.
+  NIXL is a later replacement candidate, not another required implementation.
 - First implement BF16 PD using the specification's same-model, same-dtype, same-layout
   and same logical partition-shape path. FP8 PD is a later regression after W13. Transfer the whole committed model state directly
   between P/D domains; keep routing metadata separate from tensor transport.
@@ -1065,6 +1067,9 @@ References: [NCCL collectives](https://docs.nvidia.com/deeplearning/nccl/user-gu
 
 - [ ] P prefill -> export -> transfer -> D import -> continued generation matches
   colocated execution; assert ownership/completion ordering and resource release.
+- [ ] Hold A's transfer completion and require capacity-admitted B to finish
+  prefill before releasing A. Source-state freezing is request-local; the Runner
+  must continue ingress, scheduling and completion handling during network waits.
 - [ ] Cover destination capacity rejection, cancellation and transfer failure;
   drain in-flight work without publishing incomplete state or leaking reservations.
 - [ ] Record bytes, transfer latency, TTFT/ITL and equal-GPU-budget colocated controls.
