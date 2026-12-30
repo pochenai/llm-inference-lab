@@ -1681,6 +1681,12 @@ MTP contract validation via `inspect_mtp_contract`):
   under 2-GPU TP=2/EP=2 NCCL.
 - `WeightLoader` caches parsed Safetensors shard metadata once per shard,
   keeping 35B per-expert FP8 load times at ~28 s (1 GPU) / ~32 s (2-GPU TP=2/EP=2).
+- Decode (token rows == 1) dispatches narrow-M GEMV kernels (`linear_fp8_vector`,
+  `expert_fp8_vector[_partition]`, 4 columns/block, FP32 per-128-block FMA
+  reductions) instead of 16-row MMA tiles: single-GPU 35B Graph decode
+  26.15 → ~8.5 ms/tok (3.1×), eager 27.71 → ~9.7 ms/tok; prefill keeps the MMA
+  path and first-step logits stay bitwise identical. Near-tie greedy outcomes
+  can differ from the W13 acceptance build (see `rust/docs/w13.md` §6).
 - `examples/qwen3_5.rs`, `benches/qwen3_5.rs`, and `examples/qwen3_5_reference.py`
   all detect FP8 checkpoints automatically. See `rust/docs/w13.md` for full
   correctness tolerances, memory peaks, and reproduction commands.

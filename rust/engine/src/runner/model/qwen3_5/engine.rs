@@ -66,7 +66,7 @@ use super::{
     collective::Collective,
     config::{Qwen3_5Config, Qwen3_5LayerType},
     constants::*,
-    fp8::{self, FP8_BLOCK_SIZE},
+    fp8::{self, FP8_BLOCK_SIZE, FP8_VECTOR_COLUMNS},
     graph::{
         ComputeOutput, CudaGraphMetrics, DecodeGraph, DecodeGraphs, Execution, GraphCacheStorage,
         GraphData, SharedMoeGraph, SharedMoeLayerGraph,
@@ -1884,22 +1884,41 @@ unsafe fn project_fp8_block<T: DType + DeviceCopy, O: DType>(
             &owned
         }
     };
-    let _range = ScopedRange::new(c"qwen3_5.fp8.linear");
-    fp8::linear_fp8_block(
-        out.partition([LINEAR_TILE_ROWS, LINEAR_TILE_COLUMNS]),
-        &*qn.q,
-        &*qn.scale,
-        w.weight,
-        w.scale_inv,
-    )
-    .generics(vec![
-        O::DTYPE.to_string(),
-        x.shape()[1].to_string(),
-        LINEAR_TILE_ROWS.to_string(),
-        LINEAR_TILE_COLUMNS.to_string(),
-        LINEAR_TILE_REDUCTION.to_string(),
-    ])
-    .execute(exec)?;
+    let rows = x.shape()[0] as usize;
+    let columns = out.shape()[1] as usize;
+    if rows == 1 && columns % FP8_VECTOR_COLUMNS == 0 {
+        let _range = ScopedRange::new(c"qwen3_5.fp8.linear.vector");
+        fp8::linear_fp8_vector(
+            out.partition([1, FP8_VECTOR_COLUMNS]),
+            &*qn.q,
+            &*qn.scale,
+            w.weight,
+            w.scale_inv,
+        )
+        .generics(vec![
+            O::DTYPE.to_string(),
+            x.shape()[1].to_string(),
+            FP8_VECTOR_COLUMNS.to_string(),
+        ])
+        .execute(exec)?;
+    } else {
+        let _range = ScopedRange::new(c"qwen3_5.fp8.linear");
+        fp8::linear_fp8_block(
+            out.partition([LINEAR_TILE_ROWS, LINEAR_TILE_COLUMNS]),
+            &*qn.q,
+            &*qn.scale,
+            w.weight,
+            w.scale_inv,
+        )
+        .generics(vec![
+            O::DTYPE.to_string(),
+            x.shape()[1].to_string(),
+            LINEAR_TILE_ROWS.to_string(),
+            LINEAR_TILE_COLUMNS.to_string(),
+            LINEAR_TILE_REDUCTION.to_string(),
+        ])
+        .execute(exec)?;
+    }
     Ok(())
 }
 
@@ -1930,34 +1949,71 @@ unsafe fn expert_project<T: DType + DeviceCopy>(
                     &owned
                 }
             };
-            let _range = ScopedRange::new(c"qwen3_5.fp8.expert");
-            match first_expert {
-                None => {
-                    fp8::expert_mma_fp8_block(
-                        out.partition([1, EXPERT_OUTPUT_COLUMNS]),
-                        &*qn.q,
-                        &*qn.scale,
-                        fp8_w.weight,
-                        fp8_w.scale_inv,
-                        selected,
-                        input_repeat as i32,
-                    )
-                    .generics(generics)
-                    .execute(exec)?;
+            let decode = selected.shape()[0] == 1;
+            let columns = out.shape()[1] as usize;
+            if decode && columns % FP8_VECTOR_COLUMNS == 0 {
+                let mut vector_generics = generics.clone();
+                vector_generics.push(FP8_VECTOR_COLUMNS.to_string());
+                let _range = ScopedRange::new(c"qwen3_5.fp8.expert.vector");
+                match first_expert {
+                    None => {
+                        fp8::expert_fp8_vector(
+                            out.partition([1, FP8_VECTOR_COLUMNS]),
+                            &*qn.q,
+                            &*qn.scale,
+                            fp8_w.weight,
+                            fp8_w.scale_inv,
+                            selected,
+                            input_repeat as i32,
+                        )
+                        .generics(vector_generics)
+                        .execute(exec)?;
+                    }
+                    Some(offset) => {
+                        fp8::expert_fp8_vector_partition(
+                            out.partition([1, FP8_VECTOR_COLUMNS]),
+                            &*qn.q,
+                            &*qn.scale,
+                            fp8_w.weight,
+                            fp8_w.scale_inv,
+                            selected,
+                            input_repeat as i32,
+                            offset as i32,
+                        )
+                        .generics(vector_generics)
+                        .execute(exec)?;
+                    }
                 }
-                Some(offset) => {
-                    fp8::expert_mma_fp8_block_partition(
-                        out.partition([1, EXPERT_OUTPUT_COLUMNS]),
-                        &*qn.q,
-                        &*qn.scale,
-                        fp8_w.weight,
-                        fp8_w.scale_inv,
-                        selected,
-                        input_repeat as i32,
-                        offset as i32,
-                    )
-                    .generics(generics)
-                    .execute(exec)?;
+            } else {
+                let _range = ScopedRange::new(c"qwen3_5.fp8.expert");
+                match first_expert {
+                    None => {
+                        fp8::expert_mma_fp8_block(
+                            out.partition([1, EXPERT_OUTPUT_COLUMNS]),
+                            &*qn.q,
+                            &*qn.scale,
+                            fp8_w.weight,
+                            fp8_w.scale_inv,
+                            selected,
+                            input_repeat as i32,
+                        )
+                        .generics(generics)
+                        .execute(exec)?;
+                    }
+                    Some(offset) => {
+                        fp8::expert_mma_fp8_block_partition(
+                            out.partition([1, EXPERT_OUTPUT_COLUMNS]),
+                            &*qn.q,
+                            &*qn.scale,
+                            fp8_w.weight,
+                            fp8_w.scale_inv,
+                            selected,
+                            input_repeat as i32,
+                            offset as i32,
+                        )
+                        .generics(generics)
+                        .execute(exec)?;
+                    }
                 }
             }
         }

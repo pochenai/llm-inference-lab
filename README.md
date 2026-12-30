@@ -46,7 +46,7 @@ GPUs. Multi-GPU and PD experiments require the corresponding GPU allocation.
 | 10 | [Qwen3.5-35B-A3B BF16 text engine](rust/engine/examples/qwen3_5.md), target-specific state/operators, and single-GPU Runner | ✅ Done; random sampling is an optional TODO |
 | 11 | Execution domains, model parallelism and replica routing | ✅ Done; TP/attention-TP/EP integrated with Runner + rank-local pools; physical 2-GPU NCCL (including 35B BF16), bandwidth, and TP=2 vs 2-replica controls validated |
 | 12 | Prefill/decode disaggregation and whole-state handoff | ✅ Done; direct shard copy plan, pre-registered `HostStagingPool`, GPUDirect-ready `TransferBackend` + Mooncake TCP, Runner P/D roles, TCP control plane, failure tests, and physical 2-GPU PD validated |
-| 13 | [Official Qwen3.5-35B-A3B-FP8 execution](rust/docs/w13.md) | ✅ Done; 33.26 GiB single-GPU / 18.50 GiB/GPU TP=2 EP=2, `1x128` dynamic act quant, MTP contract, CUDA Graph, PyTorch 2.8 FP8 (`cos=0.9990`) & W10 BF16 parity validated |
+| 13 | [Official Qwen3.5-35B-A3B-FP8 execution](rust/docs/w13.md) | ✅ Done; 33.26 GiB single-GPU / 18.50 GiB/GPU TP=2 EP=2, `1x128` dynamic act quant, MTP contract, CUDA Graph, PyTorch 2.8 FP8 (`cos=0.9990`) & W10 BF16 parity validated; decode GEMV follow-up 3.1× (`8.5 ms/tok` single-GPU Graph) |
 | 14 | Speculative decoding | ⬜ Planned; one draft/verify path with state rollback |
 | 15 | Hierarchical KV/model-state caching | ⬜ Planned; bounded GPU/CPU residency, eviction and reload |
 | 16 | End-to-end load validation and integrated acceptance | ⬜ Planned; sustained arrivals, resource cleanup, routing/SLO evaluation, small ablations and one reproducible report |

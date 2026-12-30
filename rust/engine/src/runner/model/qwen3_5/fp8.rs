@@ -11,6 +11,9 @@ use crate::runner::loader::WeightLoader;
 pub const FP8_BLOCK_SIZE: usize = 128;
 pub const FP8_E4M3_MAX: f32 = 448.0;
 pub const FP8_ACT_EPS: f32 = 1e-10;
+/// Output columns per block in the narrow-M FP8 GEMV kernels; must divide 128
+/// so each block's columns share one weight-scale row.
+pub const FP8_VECTOR_COLUMNS: usize = 4;
 
 /// Decode an OCP FP8 E4M3FN byte (`s:1, e:4, m:3, bias=7`, no infinity,
 /// `0x7F`/`0xFF` = NaN) into exact `f32`.
@@ -373,6 +376,7 @@ mod ops {
     const BLOCK_SIZE: i32 = 128;
     const EXPERT_OUTPUT_COLUMNS: i32 = 32;
     const EXPERT_REDUCTION_COLUMNS: i32 = 64;
+    const VECTOR_COLUMNS: i32 = 4;
 
     /// Bit-exact OCP E4M3FN (`u8`) -> `bf16` decode using only `Feature::Baseline`
     /// (`sm_80+`, including RTX 4090 `sm_89`) integer/float/bitcast ops.
@@ -686,6 +690,162 @@ mod ops {
             let zero: Tile<f32, { [1, EXPERT_OUTPUT_COLUMNS] }> =
                 constant(0.0f32, shape![1, EXPERT_OUTPUT_COLUMNS]);
             let zero: Tile<T, { [1, EXPERT_OUTPUT_COLUMNS] }> = convert_tile(zero);
+            out.store(zero);
+        }
+    }
+
+    /// Narrow-M (single token row) block-scaled FP8 GEMV. Each block owns
+    /// `VN` output columns and walks the K blocks with independent FMA
+    /// reductions instead of a dependent MMA chain, launching `N/VN` blocks
+    /// so small-N projections still fill the GPU at decode batch size 1.
+    /// Block-scale semantics match `linear_fp8_block`: FP32 partial sums per
+    /// 128-K block, scaled, then accumulated in FP32.
+    #[cutile::entry(optimization_hints = (sm_120 = (occupancy = 2,),))]
+    pub(super) fn linear_fp8_vector<O: ElementType, const K: i32, const VN: i32>(
+        out: &mut Tensor<O, { [1, VN] }>,
+        x_q: &Tensor<u8, { [-1, K] }>,
+        x_scale: &Tensor<f32, { [-1, -1] }>,
+        w_q: &Tensor<u8, { [-1, K] }>,
+        w_scale: &Tensor<f32, { [-1, -1] }>,
+    ) {
+        let p = get_tile_block_id();
+        let k_blocks: i32 = (K + BLOCK_SIZE - 1) / BLOCK_SIZE;
+        let n_scale_idx: i32 = (p.1 * VN) / BLOCK_SIZE;
+        let mut acc: Tile<f32, { [1, VN] }> = constant(0.0f32, shape![1, VN]);
+        for kb in 0..k_blocks {
+            let x_raw = x_q.partition(shape![1, BLOCK_SIZE]).load([0, kb]);
+            let w_raw = w_q.partition(shape![VN, BLOCK_SIZE]).load([p.1, kb]);
+            let x_f: Tile<f32, { [1, BLOCK_SIZE] }> =
+                convert_tile(decode_e4m3fn_to_bf16::<1, BLOCK_SIZE>(x_raw));
+            let w_f: Tile<f32, { [VN, BLOCK_SIZE] }> =
+                convert_tile(decode_e4m3fn_to_bf16::<VN, BLOCK_SIZE>(w_raw));
+            let product = w_f * x_f.broadcast(shape![VN, BLOCK_SIZE]);
+            let partial: Tile<f32, { [VN] }> = reduce_sum(product, 1);
+            let partial: Tile<f32, { [1, VN] }> = partial.reshape(shape![1, VN]);
+            let xs: Tile<f32, { [1, 1] }> = x_scale.partition(shape![1, 1]).load([0, kb]);
+            let ws: Tile<f32, { [1, 1] }> = w_scale.partition(shape![1, 1]).load([n_scale_idx, kb]);
+            acc = acc + partial * xs.broadcast(shape![1, VN]) * ws.broadcast(shape![1, VN]);
+        }
+        let result: Tile<O, { [1, VN] }> = convert_tile(acc);
+        out.store(result);
+    }
+
+    /// Narrow-M routed-expert FP8 GEMV: one block per (slot, VN columns).
+    /// Slot-to-(token row, expert) mapping matches `expert_mma_fp8_block`.
+    #[cutile::entry(optimization_hints = (sm_120 = (occupancy = 2,),))]
+    pub(super) unsafe fn expert_fp8_vector<
+        T: ElementType,
+        const K: i32,
+        const N: i32,
+        const TOP: i32,
+        const VN: i32,
+    >(
+        out: &mut Tensor<T, { [1, VN] }>,
+        x_q: &Tensor<u8, { [-1, K] }>,
+        x_scale: &Tensor<f32, { [-1, -1] }>,
+        w_q: &Tensor<u8, { [-1, K] }>,
+        w_scale: &Tensor<f32, { [-1, -1] }>,
+        ids: &Tensor<i32, { [-1, TOP] }>,
+        input_repeat: i32,
+    ) {
+        expert_fp8_vector_impl::<T, K, N, TOP, VN, false>(
+            out,
+            x_q,
+            x_scale,
+            w_q,
+            w_scale,
+            ids,
+            input_repeat,
+            0,
+        );
+    }
+
+    #[cutile::entry(optimization_hints = (sm_120 = (occupancy = 2,),))]
+    pub(super) unsafe fn expert_fp8_vector_partition<
+        T: ElementType,
+        const K: i32,
+        const N: i32,
+        const TOP: i32,
+        const VN: i32,
+    >(
+        out: &mut Tensor<T, { [1, VN] }>,
+        x_q: &Tensor<u8, { [-1, K] }>,
+        x_scale: &Tensor<f32, { [-1, -1] }>,
+        w_q: &Tensor<u8, { [-1, K] }>,
+        w_scale: &Tensor<f32, { [-1, -1] }>,
+        ids: &Tensor<i32, { [-1, TOP] }>,
+        input_repeat: i32,
+        first_expert: i32,
+    ) {
+        expert_fp8_vector_impl::<T, K, N, TOP, VN, true>(
+            out,
+            x_q,
+            x_scale,
+            w_q,
+            w_scale,
+            ids,
+            input_repeat,
+            first_expert,
+        );
+    }
+
+    unsafe fn expert_fp8_vector_impl<
+        T: ElementType,
+        const K: i32,
+        const N: i32,
+        const TOP: i32,
+        const VN: i32,
+        const PARTITIONED: bool,
+    >(
+        out: &mut Tensor<T, { [1, VN] }>,
+        x_q: &Tensor<u8, { [-1, K] }>,
+        x_scale: &Tensor<f32, { [-1, -1] }>,
+        w_q: &Tensor<u8, { [-1, K] }>,
+        w_scale: &Tensor<f32, { [-1, -1] }>,
+        ids: &Tensor<i32, { [-1, TOP] }>,
+        input_repeat: i32,
+        first_expert: i32,
+    ) {
+        let pid = get_tile_block_id();
+        let source = pointer_to_tile(ids.as_ptr()).offset(pid.0);
+        let (id, _token): (Tile<i32, { [] }>, Token) = load_ptr_tko(
+            source,
+            ordering::Weak,
+            None::<scope::TileBlock>,
+            None,
+            None,
+            None,
+            Latency::<1>,
+        );
+        let id: i32 = tile_to_scalar(id);
+        let id = id - first_expert;
+        if PARTITIONED == false || (id >= 0 && id < w_q.shape()[0] / N) {
+            let row = pid.0 / input_repeat;
+            let column = id * (N / VN) + pid.1;
+            let n_blocks_per_expert: i32 = (N + BLOCK_SIZE - 1) / BLOCK_SIZE;
+            let scale_row = id * n_blocks_per_expert + (pid.1 * VN) / BLOCK_SIZE;
+            let k_blocks: i32 = (K + BLOCK_SIZE - 1) / BLOCK_SIZE;
+            let mut acc: Tile<f32, { [1, VN] }> = constant(0.0f32, shape![1, VN]);
+            for kb in 0..k_blocks {
+                let x_raw = x_q.partition(shape![1, BLOCK_SIZE]).load([row, kb]);
+                let w_raw = w_q.partition(shape![VN, BLOCK_SIZE]).load([column, kb]);
+                let x_f: Tile<f32, { [1, BLOCK_SIZE] }> =
+                    convert_tile(decode_e4m3fn_to_bf16::<1, BLOCK_SIZE>(x_raw));
+                let w_f: Tile<f32, { [VN, BLOCK_SIZE] }> =
+                    convert_tile(decode_e4m3fn_to_bf16::<VN, BLOCK_SIZE>(w_raw));
+                let product = w_f * x_f.broadcast(shape![VN, BLOCK_SIZE]);
+                let partial: Tile<f32, { [VN] }> = reduce_sum(product, 1);
+                let partial: Tile<f32, { [1, VN] }> = partial.reshape(shape![1, VN]);
+                let xs: Tile<f32, { [1, 1] }> = x_scale.partition(shape![1, 1]).load([row, kb]);
+                let ws: Tile<f32, { [1, 1] }> =
+                    w_scale.partition(shape![1, 1]).load([scale_row, kb]);
+                acc = acc + partial * xs.broadcast(shape![1, VN]) * ws.broadcast(shape![1, VN]);
+            }
+            let result: Tile<T, { [1, VN] }> = convert_tile(acc);
+            out.store(result);
+        } else {
+            let zero: Tile<f32, { [1, VN] }> = constant(0.0f32, shape![1, VN]);
+            let zero: Tile<T, { [1, VN] }> = convert_tile(zero);
             out.store(zero);
         }
     }
@@ -1107,6 +1267,261 @@ mod tests {
                     (s - expected).abs() < 1e-4,
                     "EP=2 sum slot={slot} col={c}: got {s}, exp {expected}"
                 );
+            }
+        }
+        Ok(())
+    }
+
+    // Narrow-M GEMV kernels must match the FP64 oracle and the MMA kernels,
+    // including non-128 K tails and both expert input_repeat mappings.
+    #[tokio::test]
+    async fn gpu_fp8_vector_kernels_match_cpu_reference_and_mma() -> Result<()> {
+        let _gpu = crate::runner::GPU_TEST_LOCK.lock().await;
+        let policy = cuda_async::device_context::global_policy(0)?;
+
+        for (n, k) in [(512usize, 2048usize), (2048, 512), (128, 130), (64, 384)] {
+            let kb = k.div_ceil(FP8_BLOCK_SIZE);
+            let x_f32: Vec<f32> = (0..k)
+                .map(|i| (((i * 17 + 3) % 97) as f32 - 48.0) * 0.04)
+                .collect();
+            let (xq, xs) = quantize_activations_1x128_cpu(&x_f32, 1, k);
+            let w_f32: Vec<f32> = (0..n * k)
+                .map(|i| (((i * 29 + 7) % 89) as f32 - 44.0) * 0.02)
+                .collect();
+            let (wq, ws) = quantize_block_weights_128x128(&w_f32, n, k);
+            let nb = n.div_ceil(FP8_BLOCK_SIZE);
+            let expected = block_fp8_matmul_cpu_ref(&xq, &xs, &wq, &ws, 1, n, k);
+
+            let xq_dev = api::copy_host_vec_to_device(&Arc::new(xq))
+                .schedule(&policy)?
+                .await?
+                .reshape(&[1, k])?;
+            let xs_dev = api::copy_host_vec_to_device(&Arc::new(xs))
+                .schedule(&policy)?
+                .await?
+                .reshape(&[1, kb])?;
+            let wq_dev = api::copy_host_vec_to_device(&Arc::new(wq))
+                .schedule(&policy)?
+                .await?
+                .reshape(&[n, k])?;
+            let ws_dev = api::copy_host_vec_to_device(&Arc::new(ws))
+                .schedule(&policy)?
+                .await?
+                .reshape(&[nb, kb])?;
+
+            let mut vec_out = api::zeros::<f32>(&[1, n]).schedule(&policy)?.await?;
+            ops::linear_fp8_vector(
+                (&mut vec_out).partition([1, 4]),
+                &xq_dev,
+                &xs_dev,
+                &wq_dev,
+                &ws_dev,
+            )
+            .generics(vec!["f32".into(), k.to_string(), "4".into()])
+            .schedule(&policy)?
+            .await?;
+            let got = vec_out.to_host_vec().schedule(&policy)?.await?;
+            let max_err = got
+                .iter()
+                .zip(&expected)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_err < 1e-4, "fp8 GEMV ({n},{k}) max_err={max_err}");
+
+            let mut mma_out = api::zeros::<f32>(&[1, n]).schedule(&policy)?.await?;
+            ops::linear_fp8_block(
+                (&mut mma_out).partition([16, 64]),
+                &xq_dev,
+                &xs_dev,
+                &wq_dev,
+                &ws_dev,
+            )
+            .generics(vec![
+                "f32".into(),
+                k.to_string(),
+                "16".into(),
+                "64".into(),
+                "64".into(),
+            ])
+            .schedule(&policy)?
+            .await?;
+            let mma = mma_out.to_host_vec().schedule(&policy)?.await?;
+            let max_diff = got
+                .iter()
+                .zip(&mma)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 2e-4,
+                "fp8 GEMV vs MMA ({n},{k}) max_diff={max_diff}"
+            );
+
+            let mut bf_out = api::zeros::<bf16>(&[1, n]).schedule(&policy)?.await?;
+            ops::linear_fp8_vector(
+                (&mut bf_out).partition([1, 4]),
+                &xq_dev,
+                &xs_dev,
+                &wq_dev,
+                &ws_dev,
+            )
+            .generics(vec!["bf16".into(), k.to_string(), "4".into()])
+            .schedule(&policy)?
+            .await?;
+            let got_bf = bf_out.to_host_vec().schedule(&policy)?.await?;
+            let max_bf_err = got_bf
+                .iter()
+                .zip(&expected)
+                .map(|(a, b)| (a.to_f32() - bf16::from_f32(*b).to_f32()).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_bf_err <= 1e-2,
+                "fp8 GEMV bf16 ({n},{k}) max_err={max_bf_err}"
+            );
+        }
+
+        // Expert GEMV: rows=1 decode with gate_up (input_repeat=top) and
+        // down (input_repeat=1) mappings, full and EP=2 partitioned sums.
+        let (rows, top, num_experts, n, k) = (1usize, 2usize, 4usize, 128usize, 256usize);
+        let kb = k / FP8_BLOCK_SIZE;
+        let nb = n / FP8_BLOCK_SIZE;
+        let ids_host: Vec<i32> = vec![0, 3];
+        let mut per_expert_wq = Vec::new();
+        let mut per_expert_ws = Vec::new();
+        let mut all_wq = Vec::new();
+        let mut all_ws = Vec::new();
+        for e in 0..num_experts {
+            let wf: Vec<f32> = (0..n * k)
+                .map(|i| (((i * 23 + e * 11 + 1) % 83) as f32 - 41.0) * 0.03)
+                .collect();
+            let (wq, ws) = quantize_block_weights_128x128(&wf, n, k);
+            all_wq.extend_from_slice(&wq);
+            all_ws.extend_from_slice(&ws);
+            per_expert_wq.push(wq);
+            per_expert_ws.push(ws);
+        }
+        let ids_dev = api::copy_host_vec_to_device(&Arc::new(ids_host.clone()))
+            .schedule(&policy)?
+            .await?
+            .reshape(&[rows, top])?;
+        let wq_dev = api::copy_host_vec_to_device(&Arc::new(all_wq))
+            .schedule(&policy)?
+            .await?
+            .reshape(&[num_experts * n, k])?;
+        let ws_dev = api::copy_host_vec_to_device(&Arc::new(all_ws))
+            .schedule(&policy)?
+            .await?
+            .reshape(&[num_experts * nb, kb])?;
+
+        for input_repeat in [top, 1usize] {
+            let x_rows = rows * top / input_repeat;
+            let x_f32: Vec<f32> = (0..x_rows * k)
+                .map(|i| (((i * 13 + 5) % 73) as f32 - 36.0) * 0.05)
+                .collect();
+            let (xq, xs) = quantize_activations_1x128_cpu(&x_f32, x_rows, k);
+            let xq_dev = api::copy_host_vec_to_device(&Arc::new(xq.clone()))
+                .schedule(&policy)?
+                .await?
+                .reshape(&[x_rows, k])?;
+            let xs_dev = api::copy_host_vec_to_device(&Arc::new(xs.clone()))
+                .schedule(&policy)?
+                .await?
+                .reshape(&[x_rows, kb])?;
+
+            let mut out_dev = api::zeros::<f32>(&[rows * top, n])
+                .schedule(&policy)?
+                .await?;
+            unsafe {
+                ops::expert_fp8_vector(
+                    (&mut out_dev).partition([1, 4]),
+                    &xq_dev,
+                    &xs_dev,
+                    &wq_dev,
+                    &ws_dev,
+                    &ids_dev,
+                    input_repeat as i32,
+                )
+                .generics(vec![
+                    "f32".into(),
+                    k.to_string(),
+                    n.to_string(),
+                    top.to_string(),
+                    "4".into(),
+                ])
+                .schedule(&policy)?
+                .await?;
+            }
+            let got = out_dev.to_host_vec().schedule(&policy)?.await?;
+
+            let mut ep_sum = vec![0.0f32; rows * top * n];
+            for ep_rank in 0..2usize {
+                let first = ep_rank * 2;
+                let mut local_wq = Vec::new();
+                let mut local_ws = Vec::new();
+                for e in first..first + 2 {
+                    local_wq.extend_from_slice(&per_expert_wq[e]);
+                    local_ws.extend_from_slice(&per_expert_ws[e]);
+                }
+                let lwq = api::copy_host_vec_to_device(&Arc::new(local_wq))
+                    .schedule(&policy)?
+                    .await?
+                    .reshape(&[2 * n, k])?;
+                let lws = api::copy_host_vec_to_device(&Arc::new(local_ws))
+                    .schedule(&policy)?
+                    .await?
+                    .reshape(&[2 * nb, kb])?;
+                let mut lout = api::zeros::<f32>(&[rows * top, n])
+                    .schedule(&policy)?
+                    .await?;
+                unsafe {
+                    ops::expert_fp8_vector_partition(
+                        (&mut lout).partition([1, 4]),
+                        &xq_dev,
+                        &xs_dev,
+                        &lwq,
+                        &lws,
+                        &ids_dev,
+                        input_repeat as i32,
+                        first as i32,
+                    )
+                    .generics(vec![
+                        "f32".into(),
+                        k.to_string(),
+                        n.to_string(),
+                        top.to_string(),
+                        "4".into(),
+                    ])
+                    .schedule(&policy)?
+                    .await?;
+                }
+                let partial = lout.to_host_vec().schedule(&policy)?.await?;
+                for (acc, v) in ep_sum.iter_mut().zip(partial) {
+                    *acc += v;
+                }
+            }
+
+            for slot in 0..rows * top {
+                let r = slot / input_repeat;
+                let e = ids_host[slot % top] as usize;
+                let ref_row = block_fp8_matmul_cpu_ref(
+                    &xq[r * k..(r + 1) * k],
+                    &xs[r * kb..(r + 1) * kb],
+                    &per_expert_wq[e],
+                    &per_expert_ws[e],
+                    1,
+                    n,
+                    k,
+                );
+                for c in 0..n {
+                    let expected = ref_row[c];
+                    assert!(
+                        (got[slot * n + c] - expected).abs() < 1e-4,
+                        "expert GEMV repeat={input_repeat} slot={slot} col={c}"
+                    );
+                    assert!(
+                        (ep_sum[slot * n + c] - expected).abs() < 1e-4,
+                        "expert GEMV EP=2 repeat={input_repeat} slot={slot} col={c}"
+                    );
+                }
             }
         }
         Ok(())

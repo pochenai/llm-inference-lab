@@ -308,7 +308,7 @@ GPUs. Multi-GPU and PD experiments require the corresponding GPU allocation.
 | W10 | Qwen3.5-35B-A3B BF16 text engine and single-GPU Runner | Done; random sampling is an optional TODO outside acceptance |
 | W11 | Execution domains, model parallelism and replica routing | Done; TP/attention-TP/EP Runner integration, physical 2-GPU NCCL (including 35B BF16), 4-size NCCL bandwidth, and TP=2 vs 2-replica controls validated |
 | W12 | PD disaggregation and whole-state handoff | Done; direct shard copy plan, pre-registered `HostStagingPool`, GPUDirect-ready `TransferBackend` + Mooncake TCP, Runner P/D roles, failure/disconnect tests, and physical 2-GPU 1P1D vs colocated controls validated |
-| W13 | Official Qwen3.5-35B-A3B-FP8 execution | Done; block-scaled `u8` FP8 storage (33.26 GiB single-GPU / 18.50 GiB/GPU TP=2 EP=2), dynamic `1x128` act quant, MTP contract, CUDA Graph, PyTorch 2.8 FP8 (`cos=0.9990`) & W10 BF16 parity validated |
+| W13 | Official Qwen3.5-35B-A3B-FP8 execution | Done; block-scaled `u8` FP8 storage (33.26 GiB single-GPU / 18.50 GiB/GPU TP=2 EP=2), dynamic `1x128` act quant, MTP contract, CUDA Graph, PyTorch 2.8 FP8 (`cos=0.9990`) & W10 BF16 parity validated; decode GEMV follow-up 3.1× (`8.5 ms/tok` single-GPU Graph, [w13.md §6](rust/docs/w13.md)) |
 | W14 | Speculative decoding | Planned; one draft/verify path, state rollback and measured net benefit |
 | W15 | Hierarchical KV/model-state caching | Planned; bounded GPU/CPU tiers, eviction/reload and recompute comparison |
 | W16 | End-to-end load validation and integrated acceptance | Planned; mixed arrivals, resource cleanup, routing/SLO evaluation, small ablations and one reproducible report |
@@ -1149,7 +1149,10 @@ and 1,560 `mtp.*` tensors), validated against W10 BF16 and independent PyTorch
   (`rel_rms = 0.0465`, `mean_abs = 0.0916`, top-1 `32`, exact top-5 set);
   Rust 35B FP8 vs W10 BF16 `cos = 0.997402` (`rel_rms = 0.0772`), token-for-token
   identical 16-token greedy generation plus exact held-out math (`391`) and Rust
-  code (`fn add(a: i32, b: i32) -> i32 { a + b }`).
+  code (`fn add(a: i32, b: i32) -> i32 { a + b }`). (W13 acceptance build; the
+  decode GEMV follow-up changes the reduction tree, so single-GPU near-tie greedy
+  outcomes can differ while held-out answers stay exact — see
+  [w13.md §6](rust/docs/w13.md).)
 - [x] Measure resident weights, state, workspace, Graph peaks, and latency on
   RTX 4090 (48 GiB): single-GPU 35B FP8 fits in `33.26 GiB` weights / `63.91 MiB`
   state (`cap=128`) / `34.10 GiB` peak VRAM (`t=32` prefill `301.0 ms`, Graph
