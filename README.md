@@ -44,8 +44,8 @@ GPUs. Multi-GPU and PD experiments require the corresponding GPU allocation.
 | Week / unit | Brief content | Status |
 | --- | --- | --- |
 | 10 | [Qwen3.5-35B-A3B BF16 text engine](rust/engine/examples/qwen3_5.md), target-specific state/operators, and single-GPU Runner | ✅ Done; random sampling is an optional TODO |
-| 11 | Execution domains, model parallelism and replica routing | 🚧 TP/EP integrated with local Runner and rank-local pools; physical multi-GPU and cross-node validation pending |
-| 12 | Prefill/decode disaggregation and whole-state handoff | 🚧 Complete-state snapshots and TP/EP layout conversion implemented; Runner PD and replaceable transport pending |
+| 11 | Execution domains, model parallelism and replica routing | ✅ Done; TP/attention-TP/EP integrated with Runner + rank-local pools; physical 2-GPU NCCL (including 35B BF16), bandwidth, and TP=2 vs 2-replica controls validated |
+| 12 | Prefill/decode disaggregation and whole-state handoff | ✅ Done; direct shard copy plan, pre-registered `HostStagingPool`, GPUDirect-ready `TransferBackend` + Mooncake TCP, Runner P/D roles, TCP control plane, failure tests, and physical 2-GPU PD validated |
 | 13 | Official Qwen3.5-35B-A3B-FP8 execution | ⬜ Planned; block scales, dynamic activation quantization, memory/quality/performance validation |
 | 14 | Speculative decoding | ⬜ Planned; one draft/verify path with state rollback |
 | 15 | Hierarchical KV/model-state caching | ⬜ Planned; bounded GPU/CPU residency, eviction and reload |
@@ -70,15 +70,16 @@ against this baseline; INT4/AWQ/GGUF support is optional. FP8 alone does not mak
 
 ## Current baseline and next experiment
 
-- Qwen3.5 TP/EP now uses Runner batching, sessions and streaming with rank-local
-  pooled state, eager serial session execution and host feedback. TP/EP widths
-  remain startup parameters; distributed CUDA Graph support needs separate validation.
-  Complete-state snapshots now support CPU repartitioning across independent
-  source/destination TP/EP layouts. Next: connect Runner P/D roles and real
-  cross-process transport for the same model/dtype, with Mooncake behind
-  a replaceable transfer interface. See the
-  [PD implementation plan](design/parallelism_routing.md#current-task-minimal-qwen35-pd) and
-  [parallel validation record](rust/engine/README.md#qwen35-tensor-and-expert-parallel-correctness-baseline).
+- W11 and W12 are complete on physical 2 × RTX 4090 (48 GiB each): Qwen3.5
+  TP/attention-TP/EP runs through Runner batching, sessions and streaming with
+  rank-local pooled state (including real 35B BF16 via physical 2-GPU NCCL, peak
+  ~34.0 GiB/GPU), and multi-process PD disaggregation runs over lightweight JSON
+  TCP control + Mooncake TE TCP data plane with pre-registered `HostStagingPool`
+  slabs and a GPUDirect-ready `TransferBackend` boundary (`MemoryKind::Device`,
+  `RegistrationId`). Next milestone: **W13 — Official `Qwen3.5-35B-A3B-FP8`**
+  block-scaled execution, dynamic activation quantization, and BF16 comparison.
+  See [w11.md](rust/docs/w11.md), [parallel validation record](rust/engine/README.md#qwen35-tensor-and-expert-parallel-correctness-baseline),
+  and [Runner PD lifecycle](rust/engine/README.md#runner-pd-lifecycle).
 - Unified `CausalModel::next_tokens`; Runner owns greedy generation, EOS/budgets,
   sessions and streamed text. Qwen executes ragged suffixes in one packed GPU forward.
 - Independent reference logits/tokens and full/chunked KV checks; exclusive

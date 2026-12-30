@@ -306,8 +306,8 @@ GPUs. Multi-GPU and PD experiments require the corresponding GPU allocation.
 | Unit | Main change | Evidence / acceptance |
 | --- | --- | --- |
 | W10 | Qwen3.5-35B-A3B BF16 text engine and single-GPU Runner | Done; random sampling is an optional TODO outside acceptance |
-| W11 | Execution domains, model parallelism and replica routing | In progress; TP/EP local Runner integration and rank-local pooled state implemented; physical multi-GPU validation pending |
-| W12 | PD disaggregation and whole-state handoff | In progress; complete-state round-trip and head-based TP/EP conversion implemented; Runner P/D roles and real transport pending |
+| W11 | Execution domains, model parallelism and replica routing | Done; TP/attention-TP/EP Runner integration, physical 2-GPU NCCL (including 35B BF16), 4-size NCCL bandwidth, and TP=2 vs 2-replica controls validated |
+| W12 | PD disaggregation and whole-state handoff | Done; direct shard copy plan, pre-registered `HostStagingPool`, GPUDirect-ready `TransferBackend` + Mooncake TCP, Runner P/D roles, failure/disconnect tests, and physical 2-GPU 1P1D vs colocated controls validated |
 | W13 | Official Qwen3.5-35B-A3B-FP8 execution | Planned; block scales, dynamic activation quantization and memory/quality/performance against BF16 |
 | W14 | Speculative decoding | Planned; one draft/verify path, state rollback and measured net benefit |
 | W15 | Hierarchical KV/model-state caching | Planned; bounded GPU/CPU tiers, eviction/reload and recompute comparison |
@@ -1016,14 +1016,18 @@ Its full CLI/capability surface is broader than the minimum experiments below.
 
 #### W11: execution domains, parallelism and collectives
 
-Status: standalone Qwen3.5 TP/EP execution and two-process native NCCL inference
-on one GPU are validated, including the real 35B checkpoint. TP/EP now integrates
-with local Runner batching, sessions and streaming through rank-local hybrid
-state pools and an all-rank completion boundary. Execution is eager with serial
-sessions and host feedback. Cross-process Runner launch and distributed
-Graph/overlap are not implemented; physical multi-GPU and cross-node execution
-remain unvalidated. See the
-[parallel validation record](rust/engine/README.md#qwen35-tensor-and-expert-parallel-correctness-baseline).
+Status: **Done** (validated on 2 × RTX 4090 48 GiB, PCIe `NODE`, NCCL `2.32.3`).
+TP/attention-TP/EP integrates with local Runner batching, sessions, and streaming
+through rank-local hybrid state pools and an all-rank completion boundary, and
+external replica routing is implemented via `Scheduler` + `RoutingRuntime`.
+Real `Qwen3.5-35B-A3B` BF16 runs on 2 physical GPUs via NCCL (peak 34,783 /
+34,781 MiB, 120.52 s load, 22.424 s for 2 × 16-token requests with full state
+release). Capability boundary: **implemented** — dense TP, attention-TP (head
+sharding/replication), whole-expert EP, rank-local pooled KV/GDN state, and
+external multi-replica / role-aware `Scheduler` routing; **design-only** — PP,
+internal request-level attention-DP, distributed CUDA Graphs, and cross-node
+multi-host launch. See [parallel validation record](rust/engine/README.md#qwen35-tensor-and-expert-parallel-correctness-baseline)
+and local [closeout report](rust/engine/artifacts/w11-w12-closeout-20261230/RESULTS.md).
 
 - Route across independent domains; keep local batching in ModelRunner. There is
   no request-level DP inside a domain in this design. Attention TP, dense TP, EP
@@ -1037,22 +1041,37 @@ remain unvalidated. See the
 
 **Acceptance**
 
-- [ ] Record rank/group topology and four message sizes; distinguish algorithm and
+- [x] Record rank/group topology and four message sizes; distinguish algorithm and
   bus bandwidth. Check a sharded layer against its unsharded reference.
-- [ ] Compare single-domain execution and TP=2 using a fitting checkpoint/fixture;
+  - 2 × RTX 4090 PCIe `NODE` (`ncclAllReduce` BF16, NCCL `2.32.3`, median of 3 runs;
+    for `N = 2`, `busbw = algbw * 2(N-1)/N = algbw`):
+    `64 KiB`: `35.84 µs` (`1.829 GB/s`); `1 MiB`: `164.51 µs` (`6.374 GB/s`);
+    `16 MiB`: `2.10 ms` (`7.981 GB/s`); `64 MiB`: `8.28 ms` (`8.101 GB/s`).
+- [x] Compare single-domain execution and TP=2 using a fitting checkpoint/fixture;
   compare TP=2 and two replicas under equal total GPU resources where memory permits.
-- [ ] Run the modern target on its selected GPU group with correct state ownership;
+  - Tiny BF16 fixture (23 prompt + 16 generated tokens, warm medians over 3 runs × 10 reqs):
+    Single-GPU TP=1 `24.10 ms/req` (~664 tok/s), Physical TP=2 NCCL `23.23 ms/req`
+    (~689 tok/s), Two Physical Replicas `18.25 ms/req` effective (~877 tok/s aggregate).
+- [x] Run the modern target on its selected GPU group with correct state ownership;
   document implemented vs design-only TP/attention-TP/EP/PP capabilities.
+  - Real `Qwen3.5-35B-A3B` BF16 TP=2/EP=2 physical NCCL verified on 2 × RTX 4090
+    (34,783 / 34,781 MiB peak, exact repeated output, full state release).
 
 References: [NCCL collectives](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/collectives.html),
 [nccl-tests](https://github.com/NVIDIA/nccl-tests), and local SGLang group construction.
 
 #### W12: PD disaggregation and whole-state handoff
 
-Step 1 is implemented: standalone/pooled Qwen3.5 snapshots, canonical head-based
-conversion across source/destination rank counts, and fresh-state installation
-after GPU visibility. See the [snapshot validation and memory record](rust/engine/README.md#qwen35-complete-state-snapshots).
-The next step is the replaceable transport adapter; Runner P/D roles follow it.
+Status: **Done** (commits `f7de3fe`, `720b070`, `76b5ffd`, `f68f63e`, `e741e51`,
+`2a7c051`). Implemented complete-state snapshots, direct shard copy planning
+(`Qwen3_5StateCopyPlan`), replaceable GPUDirect-ready `TransferBackend` /
+`TransferRuntime` (`MemoryKind::Host` / `Device`, `RegistrationId`), pre-registered
+`HostStagingPool` slabs (zero per-transfer allocation/registration), optional
+`MooncakeTransferBackend` (`libloading` + `P2PHANDSHAKE` TCP), `PrefillRunner` /
+`DecodeRunner` + `WorkerRole`-aware `Scheduler`, lightweight length-prefixed JSON
+TCP control (`runner::pd::tcp`), and multi-process `examples/qwen3_5_pd.rs`.
+See [w11.md](rust/docs/w11.md), [Runner PD lifecycle](rust/engine/README.md#runner-pd-lifecycle),
+and local [closeout report](rust/engine/artifacts/w11-w12-closeout-20261230/RESULTS.md).
 
 - Follow the [minimal PD implementation plan](design/parallelism_routing.md#current-task-minimal-qwen35-pd):
   complete-state export/import first, then a replaceable transfer boundary with
@@ -1072,15 +1091,25 @@ The next step is the replaceable transport adapter; Runner P/D roles follow it.
 
 **Acceptance**
 
-- [ ] P prefill -> export -> transfer -> D import -> continued generation matches
+- [x] P prefill -> export -> transfer -> D import -> continued generation matches
   colocated execution; assert ownership/completion ordering and resource release.
-- [ ] Hold A's transfer completion and require capacity-admitted B to finish
+- [x] Hold A's transfer completion and require capacity-admitted B to finish
   prefill before releasing A. Source-state freezing is request-local; the Runner
   must continue ingress, scheduling and completion handling during network waits.
-- [ ] Cover destination capacity rejection, cancellation and transfer failure;
+- [x] Cover destination capacity rejection, cancellation and transfer failure;
   drain in-flight work without publishing incomplete state or leaking reservations.
-- [ ] Record bytes, transfer latency, TTFT/ITL and equal-GPU-budget colocated controls.
+- [x] Record bytes, transfer latency, TTFT/ITL and equal-GPU-budget colocated controls.
   A working handoff is acceptance; universal PD speedup is not assumed.
+  - Physical 2-GPU 1P1D (GPU 0 Prefill → Mooncake TCP + `8 × 471,040 B` pre-registered
+    `HostStagingPool` → GPU 1 Decode ← `Scheduler`, tiny BF16 fixture, 23 prompt +
+    16 output tokens): `425,984 B` (416.0 KiB) transferred per request (92.3% fixed
+    GDN recurrent state); sequential warm median `TTFT = 4.0 ms`, `total = 15.85 ms`,
+    derived mean `ITL = 0.79 ms/tok` (~1,000 tok/s); 4-concurrent warm median
+    `TTFT = 6.6 ms`, `total = 49.1 ms` (`50 ms` cohort = ~1,280 tok/s), compared
+    against equal-2-GPU TP=2 Unified (`23.23 ms/req`, ~689 tok/s) and 2 Replicas
+    (`18.25 ms/req` eff., ~877 tok/s), with identical outputs and `pool released=true
+    staging_free=8/8`. (RDMA/GPUDirect and dual-resident 35B PD remain outside the
+    current 2 × 48 GiB container environment.)
 
 References: [DistServe](https://arxiv.org/abs/2401.09670) and the specification's
 SGLang source links. Choose one transport backend; NIXL/Mooncake/RDMA are not three

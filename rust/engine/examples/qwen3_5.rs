@@ -207,6 +207,7 @@ async fn run<M: CausalModel<P> + 'static, P: KVPool + 'static>(
     let started = Instant::now();
     let result: Result<_> = async {
         let response = scheduler.execute(request.clone()).await?;
+        let warm_started = Instant::now();
         for _ in 1..args.repeat.get() {
             let next = scheduler.execute(request.clone()).await?;
             ensure!(
@@ -214,22 +215,40 @@ async fn run<M: CausalModel<P> + 'static, P: KVPool + 'static>(
                 "repeated request output differs"
             );
         }
-        Ok(response)
+        let warm_count = args.repeat.get() - 1;
+        let warm_elapsed = if warm_count > 0 {
+            Some((warm_count, warm_started.elapsed()))
+        } else {
+            None
+        };
+        Ok((response, warm_elapsed))
     }
     .await;
     cancel.cancel();
     scheduler.wait_stopped().await;
     task.await?;
-    let response = result?;
+    let (response, warm_elapsed) = result?;
     ensure!(
         pool.metrics() == initial && pool.can_append(0, 1),
         "session state was not released"
     );
     println!("{}", response.output);
-    eprintln!(
-        "Runner: {:.3}s, {} requests; session state released",
-        started.elapsed().as_secs_f64(),
-        args.repeat
-    );
+    if let Some((warm_count, elapsed)) = warm_elapsed {
+        let ms_per_req = elapsed.as_secs_f64() * 1000.0 / warm_count as f64;
+        eprintln!(
+            "Runner: {:.3}s, {} requests (warm {} in {:.3}s, {:.2}ms/req); session state released",
+            started.elapsed().as_secs_f64(),
+            args.repeat,
+            warm_count,
+            elapsed.as_secs_f64(),
+            ms_per_req
+        );
+    } else {
+        eprintln!(
+            "Runner: {:.3}s, {} requests; session state released",
+            started.elapsed().as_secs_f64(),
+            args.repeat
+        );
+    }
     Ok(())
 }
