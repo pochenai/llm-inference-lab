@@ -23,7 +23,7 @@ use crate::{
         loader::WeightElement,
         model::{api::CausalModel, readback::Readback},
         transfer::{
-            LocalRegions, OwnedHostBuffer, TransferBlock, TransferId, TransferManifest,
+            HostStagingPool, LocalRegions, TransferBlock, TransferId, TransferManifest,
             TransferRegion,
         },
     },
@@ -143,7 +143,7 @@ pub fn shard_layout_tag<T: DType>(
 }
 
 impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
-    async fn export_pooled_rank_buffer(
+    async fn export_pooled_rank_region(
         &self,
         state: &mut Qwen3_5Context<T>,
         pool: &NaiveKVPool<T>,
@@ -151,7 +151,9 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
         total_bytes: usize,
         offsets: &[[usize; 2]],
         lengths: &[[usize; 2]],
-    ) -> Result<Arc<OwnedHostBuffer>> {
+        staging_pool: &HostStagingPool,
+        lease: Option<Arc<dyn Send + Sync>>,
+    ) -> Result<TransferRegion> {
         ensure!(
             Arc::ptr_eq(&state.owner, &self.owner)
                 && state.is_valid()
@@ -190,11 +192,10 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
         })
         .schedule(&self.policy)?
         .await??;
-        let mut buffer =
-            OwnedHostBuffer::new_zeroed(total_bytes).map_err(|e| anyhow::anyhow!(e.to_string()))?;
-        let dst = Arc::get_mut(&mut buffer)
-            .expect("unique host buffer")
-            .as_mut_slice();
+        let mut slot = staging_pool
+            .allocate(total_bytes)
+            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        let dst = slot.as_mut_slice();
         for (layer_idx, [a, b]) in readbacks.into_iter().enumerate() {
             for (comp, rb) in [a, b].into_iter().enumerate() {
                 let off = offsets[layer_idx][comp];
@@ -203,8 +204,11 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                 dst[off..off + len].copy_from_slice(rb.as_slice());
             }
         }
+        let region = slot
+            .into_transfer_region(lease)
+            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
         state.valid = true;
-        Ok(buffer)
+        Ok(region)
     }
 
     unsafe fn enqueue_bytes<U: DType>(
@@ -221,7 +225,7 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
 
     async fn import_pooled_rank_buffer(
         &self,
-        buffer: &Arc<OwnedHostBuffer>,
+        bytes: &[u8],
         tokens: &[u32],
         offsets: &[[usize; 2]],
         lengths: &[[usize; 2]],
@@ -233,7 +237,6 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
         );
         let len = tokens.len();
         let mut state = pool.alloc_state()?;
-        let buffer = buffer.clone();
         let offsets = offsets.to_vec();
         let lengths = lengths.to_vec();
         with_context(|exec| {
@@ -241,8 +244,6 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                 pool.prepare_append(&mut state, 0..len, exec)?;
                 let context = state.context.as_mut().unwrap();
                 context.valid = false;
-                exec.retain(buffer.clone())?;
-                let bytes = buffer.as_slice();
                 for (layer_idx, (dst_layer, &kind)) in context
                     .layers
                     .iter_mut()
@@ -325,9 +326,22 @@ impl<T: WeightElement + ElementType> Qwen3_5ParallelEngine<T> {
         }
     }
 
-    /// Export committed rank-local pooled GPU state directly into per-rank host
-    /// buffers and a direct shard-to-shard `TransferManifest` (no canonical CPU
-    /// aggregation). Never holds `admission` across network transfer.
+    /// Maximum per-rank transfer byte size for `max_seq_len` committed tokens,
+    /// used to size a pre-registered `HostStagingPool` once at startup.
+    pub fn max_rank_transfer_bytes(&self, max_seq_len: usize) -> Result<usize> {
+        let layout =
+            compute_rank_buffer_layout::<T>(self.config(), self.parallel_config(), max_seq_len)?;
+        layout
+            .rank_bytes
+            .into_iter()
+            .max()
+            .context("empty parallel rank group")
+    }
+
+    /// Export committed rank-local pooled GPU state directly into per-rank slices
+    /// checked out from the pre-registered `staging_pool`, along with a direct
+    /// shard-to-shard `TransferManifest` (no canonical CPU aggregation).
+    /// Never holds `admission` across network transfer.
     pub async fn export_pooled_shard_buffers(
         &self,
         state: &mut KVContext<Qwen3_5ParallelStatePool<T>>,
@@ -335,6 +349,7 @@ impl<T: WeightElement + ElementType> Qwen3_5ParallelEngine<T> {
         transfer: TransferId,
         namespace: CacheNamespace,
         source_lease: Option<Arc<dyn Send + Sync>>,
+        staging_pool: &HostStagingPool,
     ) -> Result<(TransferManifest, LocalRegions, Vec<u32>)> {
         self.collective.check()?;
         ensure!(
@@ -389,22 +404,24 @@ impl<T: WeightElement + ElementType> Qwen3_5ParallelEngine<T> {
             } else {
                 history = Some(context.history.clone());
             }
-            let buf = engine
-                .export_pooled_rank_buffer(
+            let lease = if rank_idx == 0 {
+                source_lease.clone()
+            } else {
+                None
+            };
+            let region = engine
+                .export_pooled_rank_region(
                     context,
                     &local_pool.kv,
                     &raw.kv,
                     layout.rank_bytes[rank_idx],
                     &layout.component_offsets[rank_idx],
                     &layout.component_lengths[rank_idx],
+                    staging_pool,
+                    lease,
                 )
                 .await?;
-            let lease = if rank_idx == 0 {
-                source_lease.clone()
-            } else {
-                None
-            };
-            regions.push(TransferRegion::host(buf, lease));
+            regions.push(region);
         }
         let history = history.context("empty parallel rank group")?;
         let local_regions =
@@ -412,20 +429,25 @@ impl<T: WeightElement + ElementType> Qwen3_5ParallelEngine<T> {
         Ok((manifest, local_regions, history))
     }
 
-    /// Allocate zeroed per-rank host buffers sized for this engine's rank layout.
+    /// Check out per-rank receive slices from the pre-registered `staging_pool`
+    /// sized for this engine's rank layout (zero per-request allocation or
+    /// transport memory registration).
     pub fn allocate_pooled_receive_buffers(
         &self,
         tokens: usize,
         lease: Option<Arc<dyn Send + Sync>>,
+        staging_pool: &HostStagingPool,
     ) -> Result<LocalRegions> {
         let layout =
             compute_rank_buffer_layout::<T>(self.config(), self.parallel_config(), tokens)?;
         let mut regions = Vec::with_capacity(layout.rank_bytes.len());
         for (idx, bytes) in layout.rank_bytes.into_iter().enumerate() {
-            let buf =
-                OwnedHostBuffer::new_zeroed(bytes).map_err(|e| anyhow::anyhow!(e.to_string()))?;
             let reg_lease = if idx == 0 { lease.clone() } else { None };
-            regions.push(TransferRegion::host(buf, reg_lease));
+            let region = staging_pool
+                .allocate(bytes)
+                .and_then(|slot| slot.into_transfer_region(reg_lease))
+                .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+            regions.push(region);
         }
         LocalRegions::new(regions).map_err(|e| anyhow::anyhow!(e.to_string()))
     }
@@ -470,10 +492,13 @@ impl<T: WeightElement + ElementType> Qwen3_5ParallelEngine<T> {
             .zip(regions.regions())
             .enumerate()
         {
+            let host_bytes = region
+                .host_slice()
+                .context("Qwen3.5 host shard import requires host-accessible transfer regions")?;
             ranks.push(
                 engine
                     .import_pooled_rank_buffer(
-                        region.buffer(),
+                        host_bytes,
                         tokens,
                         &layout.component_offsets[idx],
                         &layout.component_lengths[idx],

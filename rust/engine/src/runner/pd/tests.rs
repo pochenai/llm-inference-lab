@@ -27,8 +27,8 @@ use crate::{
         kv_pool::{KVContext, KVPool, KVPoolError, KVPoolMetrics, PrefixLease},
         model::{CausalModel, ModelError, ModelInput, NextToken},
         transfer::{
-            ControlledTransferHub, LocalRegions, OwnedHostBuffer, TransferBlock, TransferId,
-            TransferManifest, TransferRegion, TransferRole, TransferRuntimeConfig,
+            ControlledTransferBackend, ControlledTransferHub, HostStagingPool, LocalRegions,
+            TransferBlock, TransferId, TransferManifest, TransferRole, TransferRuntimeConfig,
         },
     },
     scheduler::{
@@ -288,7 +288,15 @@ struct MockLease {
     _ctx: Mutex<KVContext<MockPool>>,
 }
 
-struct MockAdapter;
+struct MockAdapter {
+    staging: Arc<HostStagingPool>,
+}
+
+fn mock_endpoint(hub: &ControlledTransferHub) -> (ControlledTransferBackend, Arc<MockAdapter>) {
+    let backend = hub.endpoint();
+    let staging = HostStagingPool::new_registered(&backend, 16, 4096).unwrap();
+    (backend, Arc::new(MockAdapter { staging }))
+}
 
 impl StateTransferAdapter<MockModel, MockPool> for MockAdapter {
     async fn export_state(
@@ -300,13 +308,15 @@ impl StateTransferAdapter<MockModel, MockPool> for MockAdapter {
     ) -> Result<(TransferManifest, LocalRegions, Vec<u32>), EngineError> {
         let history = context.state().tokens.clone();
         let bytes: Vec<u8> = history.iter().flat_map(|t| t.to_le_bytes()).collect();
-        let buf = OwnedHostBuffer::from_slice(&bytes)
-            .map_err(|e| EngineError::Internal(e.to_string()))?;
         let lease: Arc<dyn Send + Sync> = Arc::new(MockLease {
             _ctx: Mutex::new(context),
         });
-        let regions = LocalRegions::new(vec![TransferRegion::host(buf, Some(lease))])
+        let region = self
+            .staging
+            .allocate_from_slice(&bytes, Some(lease))
             .map_err(|e| EngineError::Internal(e.to_string()))?;
+        let regions =
+            LocalRegions::new(vec![region]).map_err(|e| EngineError::Internal(e.to_string()))?;
         let manifest = TransferManifest {
             transfer,
             namespace,
@@ -333,10 +343,11 @@ impl StateTransferAdapter<MockModel, MockPool> for MockAdapter {
         if manifest.layout_tag != expected_tag {
             return Err(EngineError::InvalidInput("mock layout mismatch".into()));
         }
-        let buf = OwnedHostBuffer::new_zeroed(prompt_len * 4)
+        let region = self
+            .staging
+            .allocate_zeroed(prompt_len * 4, None)
             .map_err(|e| EngineError::Internal(e.to_string()))?;
-        LocalRegions::new(vec![TransferRegion::host(buf, None)])
-            .map_err(|e| EngineError::Internal(e.to_string()))
+        LocalRegions::new(vec![region]).map_err(|e| EngineError::Internal(e.to_string()))
     }
 
     async fn install_received(
@@ -348,7 +359,7 @@ impl StateTransferAdapter<MockModel, MockPool> for MockAdapter {
         prompt_tokens: Vec<u32>,
         _namespace: CacheNamespace,
     ) -> Result<KVContext<MockPool>, EngineError> {
-        let raw = regions.regions()[0].buffer().as_slice();
+        let raw = regions.regions()[0].host_slice().unwrap();
         let decoded: Vec<u32> = raw
             .chunks_exact(4)
             .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
@@ -494,12 +505,15 @@ async fn pd_overlaps_held_transfer_a_with_prefill_b_and_recovers_all_resources()
     let (d2p_tx, d2p_rx) = mpsc::unbounded_channel();
     let (phase_tx, mut phase_rx) = mpsc::unbounded_channel();
 
+    let (p_backend, p_adapter) = mock_endpoint(&hub);
+    let (d_backend, d_adapter) = mock_endpoint(&hub);
+
     let prefill = PrefillRunner::new(
         p_model,
         p_pool.clone(),
         gpu_policy(),
-        Arc::new(MockAdapter),
-        hub.endpoint(),
+        p_adapter,
+        p_backend,
         PrefillRunnerConfig {
             namespace: NS,
             max_pending_exports: 2,
@@ -520,8 +534,8 @@ async fn pd_overlaps_held_transfer_a_with_prefill_b_and_recovers_all_resources()
         d_model,
         d_pool.clone(),
         gpu_policy(),
-        Arc::new(MockAdapter),
-        hub.endpoint(),
+        d_adapter,
+        d_backend,
         DecodeRunnerConfig {
             namespace: NS,
             max_pending_imports: 2,
@@ -660,12 +674,15 @@ async fn pd_first_token_boundary_zero_one_and_eos_avoid_extra_forwards() {
     let (d2p_tx, d2p_rx) = mpsc::unbounded_channel();
     let (phase_tx, mut phase_rx) = mpsc::unbounded_channel();
 
+    let (p_backend, p_adapter) = mock_endpoint(&hub);
+    let (d_backend, d_adapter) = mock_endpoint(&hub);
+
     let prefill = PrefillRunner::new(
         p_model,
         p_pool.clone(),
         gpu_policy(),
-        Arc::new(MockAdapter),
-        hub.endpoint(),
+        p_adapter,
+        p_backend,
         PrefillRunnerConfig {
             namespace: NS,
             ..Default::default()
@@ -682,8 +699,8 @@ async fn pd_first_token_boundary_zero_one_and_eos_avoid_extra_forwards() {
         d_model,
         d_pool.clone(),
         gpu_policy(),
-        Arc::new(MockAdapter),
-        hub.endpoint(),
+        d_adapter,
+        d_backend,
         DecodeRunnerConfig {
             namespace: NS,
             ..Default::default()
@@ -795,12 +812,15 @@ async fn pd_rejects_persistent_sessions_and_handles_d_capacity_rejection_cleanly
     let (p2d_tx, p2d_rx) = mpsc::unbounded_channel();
     let (d2p_tx, d2p_rx) = mpsc::unbounded_channel();
 
+    let (p_backend, p_adapter) = mock_endpoint(&hub);
+    let (d_backend, d_adapter) = mock_endpoint(&hub);
+
     let prefill = PrefillRunner::new(
         p_model,
         p_pool.clone(),
         gpu_policy(),
-        Arc::new(MockAdapter),
-        hub.endpoint(),
+        p_adapter,
+        p_backend,
         PrefillRunnerConfig {
             namespace: NS,
             ..Default::default()
@@ -815,8 +835,8 @@ async fn pd_rejects_persistent_sessions_and_handles_d_capacity_rejection_cleanly
         d_model,
         d_pool.clone(),
         gpu_policy(),
-        Arc::new(MockAdapter),
-        hub.endpoint(),
+        d_adapter,
+        d_backend,
         DecodeRunnerConfig {
             namespace: NS,
             ..Default::default()
@@ -890,12 +910,15 @@ async fn pd_rejects_persistent_sessions_and_handles_d_capacity_rejection_cleanly
     let (uni_cmd_tx, mut uni_cmd_rx) = mpsc::unbounded_channel();
     let (uni_reply_tx, uni_reply_rx) = mpsc::unbounded_channel();
 
+    let (p_backend, p_adapter) = mock_endpoint(&hub);
+    let (d_backend, d_adapter) = mock_endpoint(&hub);
+
     let prefill = PrefillRunner::new(
         pm,
         pp.clone(),
         gpu_policy(),
-        Arc::new(MockAdapter),
-        hub.endpoint(),
+        p_adapter,
+        p_backend,
         PrefillRunnerConfig {
             namespace: NS,
             ..Default::default()
@@ -911,8 +934,8 @@ async fn pd_rejects_persistent_sessions_and_handles_d_capacity_rejection_cleanly
         dm,
         dp.clone(),
         gpu_policy(),
-        Arc::new(MockAdapter),
-        hub.endpoint(),
+        d_adapter,
+        d_backend,
         DecodeRunnerConfig {
             namespace: NS,
             ..Default::default()
@@ -1021,8 +1044,8 @@ async fn pd_quarantines_failed_transfer_until_drained_and_recovers_cleanly() {
     let p_pool = MockPool::new(2, 16, 16);
     let d_pool = MockPool::new(2, 16, 16);
 
-    let p_endpoint = hub.endpoint();
-    let d_endpoint = hub.endpoint();
+    let (p_endpoint, p_adapter) = mock_endpoint(&hub);
+    let (d_endpoint, d_adapter) = mock_endpoint(&hub);
     let d_ep_id = d_endpoint.endpoint_id();
 
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
@@ -1035,7 +1058,7 @@ async fn pd_quarantines_failed_transfer_until_drained_and_recovers_cleanly() {
         p_model,
         p_pool.clone(),
         gpu_policy(),
-        Arc::new(MockAdapter),
+        p_adapter,
         p_endpoint,
         PrefillRunnerConfig {
             namespace: NS,
@@ -1057,7 +1080,7 @@ async fn pd_quarantines_failed_transfer_until_drained_and_recovers_cleanly() {
         d_model,
         d_pool.clone(),
         gpu_policy(),
-        Arc::new(MockAdapter),
+        d_adapter,
         d_endpoint,
         DecodeRunnerConfig {
             namespace: NS,
@@ -1297,7 +1320,20 @@ async fn qwen3_5_pd_controlled_overlaps_transfer_a_with_real_gpu_prefill_b_and_m
     let d_initial = d_pool.metrics();
 
     let hub = ControlledTransferHub::new();
-    let adapter = Arc::new(Qwen3_5ShardTransferAdapter::<bf16>::new(layout_1, layout_1));
+    let p_backend = hub.endpoint();
+    let d_backend = hub.endpoint();
+    let slot_bytes = p_model.max_rank_transfer_bytes(32).unwrap();
+    let p_staging = HostStagingPool::new_registered(&p_backend, 4, slot_bytes).unwrap();
+    let d_staging = HostStagingPool::new_registered(&d_backend, 4, slot_bytes).unwrap();
+    let p_adapter = Arc::new(Qwen3_5ShardTransferAdapter::<bf16>::new(
+        layout_1,
+        layout_1,
+        p_staging.clone(),
+    ));
+    let d_adapter = Arc::new(Qwen3_5ShardTransferAdapter::<bf16>::for_decode(
+        layout_1,
+        d_staging.clone(),
+    ));
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (reply_tx, reply_rx) = mpsc::unbounded_channel();
     let (p2d_tx, p2d_rx) = mpsc::unbounded_channel();
@@ -1308,8 +1344,8 @@ async fn qwen3_5_pd_controlled_overlaps_transfer_a_with_real_gpu_prefill_b_and_m
         p_model,
         p_pool.clone(),
         gpu_policy(),
-        adapter.clone(),
-        hub.endpoint(),
+        p_adapter,
+        p_backend,
         PrefillRunnerConfig {
             namespace: NS,
             max_pending_exports: 2,
@@ -1329,8 +1365,8 @@ async fn qwen3_5_pd_controlled_overlaps_transfer_a_with_real_gpu_prefill_b_and_m
         d_model,
         d_pool.clone(),
         gpu_policy(),
-        adapter,
-        hub.endpoint(),
+        d_adapter,
+        d_backend,
         DecodeRunnerConfig {
             namespace: NS,
             max_pending_imports: 2,
@@ -1433,6 +1469,8 @@ async fn qwen3_5_pd_controlled_overlaps_transfer_a_with_real_gpu_prefill_b_and_m
     .await;
     assert_eq!(p_pool.metrics(), p_initial);
     assert_eq!(d_pool.metrics(), d_initial);
+    assert_eq!(p_staging.used_slots(), 0);
+    assert_eq!(d_staging.used_slots(), 0);
 
     cancel.cancel();
     scheduler.wait_stopped().await;
@@ -1475,7 +1513,29 @@ async fn qwen3_5_pd_controlled_overlaps_transfer_a_with_real_gpu_prefill_b_and_m
         let pp_init = pp.metrics();
         let dp_init = dp.metrics();
         let hub = ControlledTransferHub::new();
-        let adapter = Arc::new(Qwen3_5ShardTransferAdapter::<f32>::new(src_l, dst_l));
+        let p_backend = hub.endpoint();
+        let d_backend = hub.endpoint();
+        let p_staging = HostStagingPool::new_registered(
+            &p_backend,
+            4 * src_l.tp_size,
+            pm.max_rank_transfer_bytes(32).unwrap(),
+        )
+        .unwrap();
+        let d_staging = HostStagingPool::new_registered(
+            &d_backend,
+            4 * dst_l.tp_size,
+            dm.max_rank_transfer_bytes(32).unwrap(),
+        )
+        .unwrap();
+        let p_adapter = Arc::new(Qwen3_5ShardTransferAdapter::<f32>::new(
+            src_l,
+            dst_l,
+            p_staging.clone(),
+        ));
+        let d_adapter = Arc::new(Qwen3_5ShardTransferAdapter::<f32>::for_decode(
+            dst_l,
+            d_staging.clone(),
+        ));
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (reply_tx, reply_rx) = mpsc::unbounded_channel();
         let (p2d_tx, p2d_rx) = mpsc::unbounded_channel();
@@ -1485,8 +1545,8 @@ async fn qwen3_5_pd_controlled_overlaps_transfer_a_with_real_gpu_prefill_b_and_m
             pm,
             pp.clone(),
             gpu_policy(),
-            adapter.clone(),
-            hub.endpoint(),
+            p_adapter,
+            p_backend,
             PrefillRunnerConfig {
                 namespace: NS,
                 ..Default::default()
@@ -1502,8 +1562,8 @@ async fn qwen3_5_pd_controlled_overlaps_transfer_a_with_real_gpu_prefill_b_and_m
             dm,
             dp.clone(),
             gpu_policy(),
-            adapter,
-            hub.endpoint(),
+            d_adapter,
+            d_backend,
             DecodeRunnerConfig {
                 namespace: NS,
                 ..Default::default()
@@ -1551,6 +1611,8 @@ async fn qwen3_5_pd_controlled_overlaps_transfer_a_with_real_gpu_prefill_b_and_m
         .await;
         assert_eq!(pp.metrics(), pp_init);
         assert_eq!(dp.metrics(), dp_init);
+        assert_eq!(p_staging.used_slots(), 0);
+        assert_eq!(d_staging.used_slots(), 0);
         cancel.cancel();
         scheduler.wait_stopped().await;
         let _ = ph.await;
@@ -1608,7 +1670,28 @@ async fn qwen3_5_pd_mooncake_tcp_matches_unified() {
 
     let p_backend = MooncakeTransferBackend::new(MooncakeConfig::default()).unwrap();
     let d_backend = MooncakeTransferBackend::new(MooncakeConfig::default()).unwrap();
-    let adapter = Arc::new(Qwen3_5ShardTransferAdapter::<bf16>::new(layout, layout));
+    let slot_bytes = p_model.max_rank_transfer_bytes(32).unwrap();
+    let p_staging = crate::runner::transfer::HostStagingPool::new_registered(
+        &p_backend,
+        4 * layout.tp_size,
+        slot_bytes,
+    )
+    .unwrap();
+    let d_staging = crate::runner::transfer::HostStagingPool::new_registered(
+        &d_backend,
+        4 * layout.tp_size,
+        slot_bytes,
+    )
+    .unwrap();
+    let p_adapter = Arc::new(Qwen3_5ShardTransferAdapter::<bf16>::new(
+        layout,
+        layout,
+        p_staging.clone(),
+    ));
+    let d_adapter = Arc::new(Qwen3_5ShardTransferAdapter::<bf16>::for_decode(
+        layout,
+        d_staging.clone(),
+    ));
 
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (reply_tx, reply_rx) = mpsc::unbounded_channel();
@@ -1620,7 +1703,7 @@ async fn qwen3_5_pd_mooncake_tcp_matches_unified() {
         p_model,
         p_pool.clone(),
         gpu_policy(),
-        adapter.clone(),
+        p_adapter,
         p_backend,
         PrefillRunnerConfig {
             namespace: NS,
@@ -1637,7 +1720,7 @@ async fn qwen3_5_pd_mooncake_tcp_matches_unified() {
         d_model,
         d_pool.clone(),
         gpu_policy(),
-        adapter,
+        d_adapter,
         d_backend,
         DecodeRunnerConfig {
             namespace: NS,
@@ -1675,6 +1758,8 @@ async fn qwen3_5_pd_mooncake_tcp_matches_unified() {
 
     assert_eq!(p_pool.metrics(), p_init);
     assert_eq!(d_pool.metrics(), d_init);
+    assert_eq!(p_staging.used_slots(), 0);
+    assert_eq!(d_staging.used_slots(), 0);
 
     cancel.cancel();
     scheduler.wait_stopped().await;
@@ -1699,13 +1784,15 @@ async fn pd_ignores_duplicate_and_stale_control_and_transfer_events() {
 
     let p2d_inject = p2d_tx.clone();
     let d2p_inject = d2p_tx.clone();
+    let (p_backend, p_adapter) = mock_endpoint(&hub);
+    let (d_backend, d_adapter) = mock_endpoint(&hub);
 
     let prefill = PrefillRunner::new(
         p_model,
         p_pool.clone(),
         gpu_policy(),
-        Arc::new(MockAdapter),
-        hub.endpoint(),
+        p_adapter,
+        p_backend,
         PrefillRunnerConfig {
             namespace: NS,
             ..Default::default()
@@ -1721,8 +1808,8 @@ async fn pd_ignores_duplicate_and_stale_control_and_transfer_events() {
         d_model,
         d_pool.clone(),
         gpu_policy(),
-        Arc::new(MockAdapter),
-        hub.endpoint(),
+        d_adapter,
+        d_backend,
         DecodeRunnerConfig {
             namespace: NS,
             ..Default::default()
@@ -1838,8 +1925,8 @@ async fn pd_partial_failure_isolates_failed_request_while_peer_succeeds() {
     let p_pool = MockPool::new(4, 32, 16);
     let d_pool = MockPool::new(4, 32, 16);
 
-    let p_endpoint = hub.endpoint();
-    let d_endpoint = hub.endpoint();
+    let (p_endpoint, p_adapter) = mock_endpoint(&hub);
+    let (d_endpoint, d_adapter) = mock_endpoint(&hub);
     let d_ep_id = d_endpoint.endpoint_id();
 
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
@@ -1852,7 +1939,7 @@ async fn pd_partial_failure_isolates_failed_request_while_peer_succeeds() {
         p_model,
         p_pool.clone(),
         gpu_policy(),
-        Arc::new(MockAdapter),
+        p_adapter,
         p_endpoint,
         PrefillRunnerConfig {
             namespace: NS,
@@ -1873,7 +1960,7 @@ async fn pd_partial_failure_isolates_failed_request_while_peer_succeeds() {
         d_model,
         d_pool.clone(),
         gpu_policy(),
-        Arc::new(MockAdapter),
+        d_adapter,
         d_endpoint,
         DecodeRunnerConfig {
             namespace: NS,
@@ -2031,13 +2118,15 @@ async fn pd_cancellation_and_tcp_peer_disconnect_release_all_resources() {
     .unwrap();
     assert_eq!(p_tcp.decode_peer, d_info);
 
+    let (p_backend, p_adapter) = mock_endpoint(&hub);
+    let (d_backend, d_adapter) = mock_endpoint(&hub);
     let (phase_tx, mut phase_rx) = mpsc::unbounded_channel();
     let prefill = PrefillRunner::new(
         p_model,
         p_pool.clone(),
         gpu_policy(),
-        Arc::new(MockAdapter),
-        hub.endpoint(),
+        p_adapter,
+        p_backend,
         PrefillRunnerConfig {
             namespace: NS,
             ..Default::default()
@@ -2053,8 +2142,8 @@ async fn pd_cancellation_and_tcp_peer_disconnect_release_all_resources() {
         d_model,
         d_pool.clone(),
         gpu_policy(),
-        Arc::new(MockAdapter),
-        hub.endpoint(),
+        d_adapter,
+        d_backend,
         DecodeRunnerConfig {
             namespace: NS,
             ..Default::default()
@@ -2262,11 +2351,27 @@ async fn qwen3_5_pd_mooncake_tcp_cross_layout_matrix_matches_unified() {
 
         let p_backend = MooncakeTransferBackend::new(MooncakeConfig::default()).unwrap();
         let d_backend = MooncakeTransferBackend::new(MooncakeConfig::default()).unwrap();
+        let p_staging = HostStagingPool::new_registered(
+            &p_backend,
+            4 * src_l.tp_size,
+            pm.max_rank_transfer_bytes(32).unwrap(),
+        )
+        .unwrap();
+        let d_staging = HostStagingPool::new_registered(
+            &d_backend,
+            4 * dst_l.tp_size,
+            dm.max_rank_transfer_bytes(32).unwrap(),
+        )
+        .unwrap();
         let p_adapter = Arc::new(Qwen3_5ShardTransferAdapter::<f32>::new(
             src_l,
             discovered_dst,
+            p_staging.clone(),
         ));
-        let d_adapter = Arc::new(Qwen3_5ShardTransferAdapter::<f32>::for_decode(dst_l));
+        let d_adapter = Arc::new(Qwen3_5ShardTransferAdapter::<f32>::for_decode(
+            dst_l,
+            d_staging.clone(),
+        ));
         let (phase_tx, mut phase_rx) = mpsc::unbounded_channel();
 
         let prefill = PrefillRunner::new(
@@ -2348,6 +2453,8 @@ async fn qwen3_5_pd_mooncake_tcp_cross_layout_matrix_matches_unified() {
         }
         assert_eq!(pp.metrics(), pp_init);
         assert_eq!(dp.metrics(), dp_init);
+        assert_eq!(p_staging.used_slots(), 0);
+        assert_eq!(d_staging.used_slots(), 0);
 
         cancel.cancel();
         scheduler.wait_stopped().await;

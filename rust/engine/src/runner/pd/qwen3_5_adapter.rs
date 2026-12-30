@@ -17,16 +17,19 @@ use crate::{
             shard_layout_tag, Qwen3_5ParallelConfig, Qwen3_5ParallelEngine,
             Qwen3_5ParallelStatePool, SHARD_TRANSFER_SCHEMA_VERSION,
         },
-        transfer::{LocalRegions, TransferId, TransferManifest},
+        transfer::{HostStagingPool, LocalRegions, TransferId, TransferManifest},
     },
     scheduler::CacheNamespace,
 };
 
 /// Adapts `Qwen3_5ParallelEngine<T>` to `PrefillRunner` / `DecodeRunner` without
-/// dense canonical CPU aggregation.
+/// dense canonical CPU aggregation. Draws all export/import regions from a
+/// pre-registered `HostStagingPool` (zero per-request allocation or transport
+/// memory registration).
 pub struct Qwen3_5ShardTransferAdapter<T: WeightElement + ElementType> {
     source_layout: Option<Qwen3_5ParallelConfig>,
     destination_layout: Qwen3_5ParallelConfig,
+    staging_pool: Arc<HostStagingPool>,
     _marker: PhantomData<fn() -> T>,
 }
 
@@ -35,6 +38,7 @@ impl<T: WeightElement + ElementType> Clone for Qwen3_5ShardTransferAdapter<T> {
         Self {
             source_layout: self.source_layout,
             destination_layout: self.destination_layout,
+            staging_pool: self.staging_pool.clone(),
             _marker: PhantomData,
         }
     }
@@ -44,20 +48,26 @@ impl<T: WeightElement + ElementType> Qwen3_5ShardTransferAdapter<T> {
     pub fn new(
         source_layout: Qwen3_5ParallelConfig,
         destination_layout: Qwen3_5ParallelConfig,
+        staging_pool: Arc<HostStagingPool>,
     ) -> Self {
         Self {
             source_layout: Some(source_layout),
             destination_layout,
+            staging_pool,
             _marker: PhantomData,
         }
     }
 
     /// Decode-side adapter that accepts any valid source layout targeting
     /// `destination_layout` with matching dtype, schema version, and token count.
-    pub fn for_decode(destination_layout: Qwen3_5ParallelConfig) -> Self {
+    pub fn for_decode(
+        destination_layout: Qwen3_5ParallelConfig,
+        staging_pool: Arc<HostStagingPool>,
+    ) -> Self {
         Self {
             source_layout: None,
             destination_layout,
+            staging_pool,
             _marker: PhantomData,
         }
     }
@@ -125,19 +135,19 @@ impl<T: WeightElement + ElementType>
                 transfer,
                 namespace,
                 None,
+                &self.staging_pool,
             )
             .await
             .map_err(|e| EngineError::Internal(e.to_string()))?;
-        // Attach the source KVContext as a lease on the first region so source
-        // pool slots remain reserved until `TransferEvent::SourceDrained`.
+        // Attach the source KVContext as a composed lease on the first region so
+        // BOTH the staging-pool slot guard AND source KV pool slots remain reserved
+        // until `TransferEvent::SourceDrained`.
         let lease: Arc<dyn Send + Sync> = Arc::new(SourceContextLease {
             _context: Mutex::new(context),
         });
         let mut owned = regions.into_regions();
-        let first = owned.remove(0);
-        let first_with_lease =
-            crate::runner::transfer::TransferRegion::host(first.buffer().clone(), Some(lease));
-        owned.insert(0, first_with_lease);
+        let first = owned.remove(0).with_lease(lease);
+        owned.insert(0, first);
         let retained =
             LocalRegions::new(owned).map_err(|e| EngineError::Internal(e.to_string()))?;
         Ok((manifest, retained, history))
@@ -151,7 +161,7 @@ impl<T: WeightElement + ElementType>
     ) -> Result<LocalRegions, EngineError> {
         self.validate_manifest_layout(model.parallel_config(), manifest, prompt_len)?;
         model
-            .allocate_pooled_receive_buffers(prompt_len, None)
+            .allocate_pooled_receive_buffers(prompt_len, None, &self.staging_pool)
             .map_err(|e| EngineError::InvalidInput(e.to_string()))
     }
 

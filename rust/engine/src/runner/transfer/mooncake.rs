@@ -8,7 +8,7 @@ use std::{
     ffi::{c_char, c_int, c_void, CStr, CString},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     thread::JoinHandle,
@@ -22,8 +22,8 @@ use tokio::sync::mpsc;
 use super::{
     backend::TransferBackend,
     types::{
-        LocalRegions, OwnedHostBuffer, ReceiveDescriptor, TransferError, TransferEvent, TransferId,
-        TransferManifest, TransferRole,
+        LocalRegions, MemoryKind, MemoryPoolDesc, OwnedHostBuffer, ReceiveDescriptor,
+        RegistrationId, TransferError, TransferEvent, TransferId, TransferManifest, TransferRole,
     },
 };
 
@@ -314,49 +314,32 @@ impl RawEngine {
         }
     }
 
-    fn register_buffers(
+    fn register_raw_memory(
         &self,
-        buffers: &[Arc<OwnedHostBuffer>],
+        ptr: *mut c_void,
+        byte_len: usize,
         remote_accessible: bool,
     ) -> Result<(), TransferError> {
         let loc = CString::new(WILDCARD_LOCATION).unwrap();
-        for (idx, buf) in buffers.iter().enumerate() {
-            let rc = unsafe {
-                (self.api.register_local_memory)(
-                    self.handle,
-                    buf.as_mut_ptr_for_backend() as *mut c_void,
-                    buf.len(),
-                    loc.as_ptr(),
-                    c_int::from(remote_accessible),
-                )
-            };
-            if rc != 0 {
-                for prev in &buffers[..idx] {
-                    unsafe {
-                        (self.api.unregister_local_memory)(
-                            self.handle,
-                            prev.as_mut_ptr_for_backend() as *mut c_void,
-                        );
-                    }
-                }
-                return Err(TransferError::Backend(format!(
-                    "registerLocalMemory(len={}) failed with rc={rc}",
-                    buf.len()
-                )));
-            }
+        let rc = unsafe {
+            (self.api.register_local_memory)(
+                self.handle,
+                ptr,
+                byte_len,
+                loc.as_ptr(),
+                c_int::from(remote_accessible),
+            )
+        };
+        if rc != 0 {
+            return Err(TransferError::Backend(format!(
+                "registerLocalMemory(len={byte_len}) failed with rc={rc}"
+            )));
         }
         Ok(())
     }
 
-    fn unregister_buffers(&self, buffers: &[Arc<OwnedHostBuffer>]) {
-        for buf in buffers {
-            unsafe {
-                (self.api.unregister_local_memory)(
-                    self.handle,
-                    buf.as_mut_ptr_for_backend() as *mut c_void,
-                );
-            }
-        }
+    fn unregister_raw_memory(&self, ptr: *mut c_void) {
+        unsafe { (self.api.unregister_local_memory)(self.handle, ptr) };
     }
 }
 
@@ -383,16 +366,20 @@ impl Drop for RawEngine {
 }
 
 struct ActiveDestination {
-    buffers: Vec<Arc<OwnedHostBuffer>>,
+    /// Backing pool slabs pinned for the lifetime of this receive.
+    _pinned_backings: Vec<Arc<OwnedHostBuffer>>,
     expected_bytes: usize,
     ready_emitted: bool,
 }
 
 struct SharedState {
     engine: Arc<RawEngine>,
+    pools: Mutex<HashMap<RegistrationId, MemoryPoolDesc>>,
+    next_pool_id: AtomicU64,
+    pool_registrations: AtomicUsize,
     destinations: Mutex<HashMap<TransferId, ActiveDestination>>,
     aborted_sources: Mutex<HashSet<TransferId>>,
-    quarantined_buffers: Mutex<Vec<Arc<OwnedHostBuffer>>>,
+    quarantined_pinned: Mutex<Vec<Arc<OwnedHostBuffer>>>,
     tx: mpsc::UnboundedSender<TransferEvent>,
     shutdown: AtomicBool,
 }
@@ -473,9 +460,12 @@ impl MooncakeTransferBackend {
         let (tx, rx) = mpsc::unbounded_channel();
         let shared = Arc::new(SharedState {
             engine,
+            pools: Mutex::new(HashMap::new()),
+            next_pool_id: AtomicU64::new(1),
+            pool_registrations: AtomicUsize::new(0),
             destinations: Mutex::new(HashMap::new()),
             aborted_sources: Mutex::new(HashSet::new()),
-            quarantined_buffers: Mutex::new(Vec::new()),
+            quarantined_pinned: Mutex::new(Vec::new()),
             tx,
             shutdown: AtomicBool::new(false),
         });
@@ -501,6 +491,51 @@ impl MooncakeTransferBackend {
         &self.local_segment_name
     }
 
+    pub fn pool_registration_count(&self) -> usize {
+        self.shared.pool_registrations.load(Ordering::Acquire)
+    }
+
+    /// Validate that every region belongs to a pre-registered pool on this backend
+    /// and return backing slab pins for lifetime safety. Zero `registerLocalMemory`
+    /// calls occur per transfer.
+    fn validate_and_pin_regions(
+        &self,
+        regions: &LocalRegions,
+    ) -> Result<Vec<Arc<OwnedHostBuffer>>, TransferError> {
+        let pools = self.shared.pools.lock().unwrap();
+        let mut pinned_backings = Vec::with_capacity(regions.regions().len());
+        for region in regions.regions() {
+            if !self.supports_memory_kind(region.memory_kind()) {
+                return Err(TransferError::InvalidInput(format!(
+                    "Mooncake TCP backend does not support {:?} regions; GPUDirect Device memory requires RDMA + USE_CUDA",
+                    region.memory_kind()
+                )));
+            }
+            let reg_id = region.registration_id();
+            let pool = pools.get(&reg_id).ok_or_else(|| {
+                TransferError::InvalidInput(format!(
+                    "unknown Mooncake pre-registered pool handle {}",
+                    reg_id.0
+                ))
+            })?;
+            if pool.memory_kind != region.memory_kind()
+                || !pool.contains(region.addr(), region.byte_len())
+            {
+                return Err(TransferError::InvalidInput(format!(
+                    "region addr={} len={} outside Mooncake registered pool {}",
+                    region.addr(),
+                    region.byte_len(),
+                    reg_id.0
+                )));
+            }
+            let (backing, _, _) = region.host_backing_pin().ok_or_else(|| {
+                TransferError::InvalidInput("Mooncake TCP backend requires host backing".into())
+            })?;
+            pinned_backings.push(backing);
+        }
+        Ok(pinned_backings)
+    }
+
     fn reap_finished_senders(&self) {
         let mut threads = self.sender_threads.lock().unwrap();
         let mut remaining = Vec::with_capacity(threads.len());
@@ -518,6 +553,39 @@ impl MooncakeTransferBackend {
 impl TransferBackend for MooncakeTransferBackend {
     fn backend_name(&self) -> &'static str {
         MOONCAKE_TCP_BACKEND_NAME
+    }
+
+    fn supports_memory_kind(&self, kind: MemoryKind) -> bool {
+        matches!(kind, MemoryKind::Host)
+    }
+
+    fn register_memory_pool(&self, desc: MemoryPoolDesc) -> Result<RegistrationId, TransferError> {
+        desc.validate()?;
+        if !self.supports_memory_kind(desc.memory_kind) {
+            return Err(TransferError::InvalidInput(format!(
+                "Mooncake TCP backend does not support {:?} memory pools; GPUDirect Device memory requires RDMA + USE_CUDA",
+                desc.memory_kind
+            )));
+        }
+        self.shared.engine.register_raw_memory(
+            desc.base_ptr as *mut c_void,
+            desc.byte_len,
+            true,
+        )?;
+        let id = RegistrationId(self.shared.next_pool_id.fetch_add(1, Ordering::AcqRel));
+        self.shared.pools.lock().unwrap().insert(id, desc);
+        self.shared
+            .pool_registrations
+            .fetch_add(1, Ordering::AcqRel);
+        Ok(id)
+    }
+
+    fn unregister_memory_pool(&self, id: RegistrationId) {
+        if let Some(desc) = self.shared.pools.lock().unwrap().remove(&id) {
+            self.shared
+                .engine
+                .unregister_raw_memory(desc.base_ptr as *mut c_void);
+        }
     }
 
     fn take_events(&self) -> Result<mpsc::UnboundedReceiver<TransferEvent>, TransferError> {
@@ -546,25 +614,17 @@ impl TransferBackend for MooncakeTransferBackend {
                 manifest.transfer.0
             )));
         }
-        let buffers: Vec<Arc<OwnedHostBuffer>> = destination
-            .regions()
-            .iter()
-            .map(|r| r.buffer().clone())
-            .collect();
-        self.shared.engine.register_buffers(&buffers, true)?;
-        let region_addrs: Vec<u64> = buffers.iter().map(|b| b.as_ptr() as u64).collect();
+        let pinned_backings = self.validate_and_pin_regions(destination)?;
+        let region_addrs: Vec<u64> = destination.regions().iter().map(|r| r.addr()).collect();
         let opaque = serde_json::to_vec(&MooncakeOpaqueDescriptor {
             segment_name: self.local_segment_name.clone(),
             region_addrs,
         })
-        .map_err(|e| {
-            self.shared.engine.unregister_buffers(&buffers);
-            TransferError::Backend(e.to_string())
-        })?;
+        .map_err(|e| TransferError::Backend(e.to_string()))?;
         self.shared.destinations.lock().unwrap().insert(
             manifest.transfer,
             ActiveDestination {
-                buffers,
+                _pinned_backings: pinned_backings,
                 expected_bytes,
                 ready_emitted: false,
             },
@@ -596,35 +656,26 @@ impl TransferBackend for MooncakeTransferBackend {
                 "Mooncake descriptor address count differs from region lengths".into(),
             ));
         }
+        let pinned_backings = self.validate_and_pin_regions(source)?;
         let segment_id = self
             .shared
             .engine
             .open_segment_cached(&remote.segment_name)?;
-        let source_buffers: Vec<Arc<OwnedHostBuffer>> = source
-            .regions()
-            .iter()
-            .map(|r| r.buffer().clone())
-            .collect();
-        self.shared
-            .engine
-            .register_buffers(&source_buffers, false)?;
 
         let mut requests = Vec::with_capacity(manifest.blocks.len());
         for block in &manifest.blocks {
-            let src_ptr = unsafe {
-                source_buffers[block.source_region]
-                    .as_mut_ptr_for_backend()
-                    .add(block.source_offset) as *mut c_void
-            };
+            let src_addr = source.regions()[block.source_region]
+                .addr()
+                .checked_add(block.source_offset as u64)
+                .ok_or_else(|| TransferError::InvalidInput("source address overflow".into()))?;
             let target_offset = remote.region_addrs[block.destination_region]
                 .checked_add(block.destination_offset as u64)
                 .ok_or_else(|| {
-                    self.shared.engine.unregister_buffers(&source_buffers);
                     TransferError::InvalidInput("remote target address overflow".into())
                 })?;
             requests.push(TransferRequestC {
                 opcode: OPCODE_WRITE,
-                source: src_ptr,
+                source: src_addr as *mut c_void,
                 target_id: segment_id,
                 target_offset,
                 length: block.byte_len as u64,
@@ -635,7 +686,6 @@ impl TransferBackend for MooncakeTransferBackend {
             (self.shared.engine.api.allocate_batch_id)(self.shared.engine.handle, requests.len())
         };
         if batch_id == INVALID_BATCH {
-            self.shared.engine.unregister_buffers(&source_buffers);
             return Err(TransferError::Backend("allocateBatchID failed".into()));
         }
 
@@ -657,7 +707,6 @@ impl TransferBackend for MooncakeTransferBackend {
         };
         if rc != 0 {
             unsafe { (self.shared.engine.api.free_batch_id)(self.shared.engine.handle, batch_id) };
-            self.shared.engine.unregister_buffers(&source_buffers);
             self.shared.engine.evict_segment(&remote.segment_name);
             return Err(TransferError::Backend(format!(
                 "submitTransferWithNotify failed with rc={rc}"
@@ -670,7 +719,7 @@ impl TransferBackend for MooncakeTransferBackend {
         let peer_name = remote.segment_name;
         let timeout = self.transfer_timeout;
         let poll_interval = self.poll_interval;
-        let fallback_buffers = source_buffers.clone();
+        let fallback_pinned = pinned_backings.clone();
         let handle = std::thread::Builder::new()
             .name(format!("mooncake-tx-{}", transfer.0))
             .spawn(move || {
@@ -680,18 +729,18 @@ impl TransferBackend for MooncakeTransferBackend {
                     batch_id,
                     expected_bytes,
                     peer_name,
-                    source_buffers,
+                    pinned_backings,
                     timeout,
                     poll_interval,
                 )
             })
             .map_err(|e| {
-                // Keep buffers quarantined if we somehow failed to spawn the completion watcher.
+                // Keep backing slabs pinned if we somehow failed to spawn the completion watcher.
                 self.shared
-                    .quarantined_buffers
+                    .quarantined_pinned
                     .lock()
                     .unwrap()
-                    .extend(fallback_buffers);
+                    .extend(fallback_pinned);
                 TransferError::Backend(format!("failed to spawn transfer watcher: {e}"))
             })?;
         self.sender_threads.lock().unwrap().push(handle);
@@ -704,8 +753,14 @@ impl TransferBackend for MooncakeTransferBackend {
                 self.shared.aborted_sources.lock().unwrap().insert(transfer);
             }
             TransferRole::Destination => {
-                if let Some(dest) = self.shared.destinations.lock().unwrap().remove(&transfer) {
-                    self.shared.engine.unregister_buffers(&dest.buffers);
+                if self
+                    .shared
+                    .destinations
+                    .lock()
+                    .unwrap()
+                    .remove(&transfer)
+                    .is_some()
+                {
                     let _ = self
                         .shared
                         .tx
@@ -716,9 +771,7 @@ impl TransferBackend for MooncakeTransferBackend {
     }
 
     fn release_destination(&self, transfer: TransferId) {
-        if let Some(dest) = self.shared.destinations.lock().unwrap().remove(&transfer) {
-            self.shared.engine.unregister_buffers(&dest.buffers);
-        }
+        self.shared.destinations.lock().unwrap().remove(&transfer);
     }
 }
 
@@ -732,25 +785,21 @@ impl Drop for MooncakeTransferBackend {
         for handle in threads {
             let _ = handle.join();
         }
-        let remaining_dests: Vec<_> = self
+        self.shared.destinations.lock().unwrap().clear();
+        let remaining_pools: Vec<_> = self
             .shared
-            .destinations
+            .pools
             .lock()
             .unwrap()
             .drain()
             .map(|(_, d)| d)
             .collect();
-        for dest in remaining_dests {
-            self.shared.engine.unregister_buffers(&dest.buffers);
+        for pool in remaining_pools {
+            self.shared
+                .engine
+                .unregister_raw_memory(pool.base_ptr as *mut c_void);
         }
-        let quarantined: Vec<_> = self
-            .shared
-            .quarantined_buffers
-            .lock()
-            .unwrap()
-            .drain(..)
-            .collect();
-        self.shared.engine.unregister_buffers(&quarantined);
+        self.shared.quarantined_pinned.lock().unwrap().clear();
     }
 }
 
@@ -761,7 +810,7 @@ fn poll_source_batch(
     batch_id: BatchId,
     expected_bytes: usize,
     peer_name: String,
-    source_buffers: Vec<Arc<OwnedHostBuffer>>,
+    pinned_backings: Vec<Arc<OwnedHostBuffer>>,
     timeout: Duration,
     poll_interval: Duration,
 ) {
@@ -812,7 +861,6 @@ fn poll_source_batch(
     let free_rc = unsafe { (shared.engine.api.free_batch_id)(shared.engine.handle, batch_id) };
     match outcome {
         Ok(transferred_bytes) => {
-            shared.engine.unregister_buffers(&source_buffers);
             let _ = shared.tx.send(TransferEvent::SourceDrained {
                 transfer,
                 transferred_bytes,
@@ -821,21 +869,13 @@ fn poll_source_batch(
         Err(message) => {
             shared.engine.evict_segment(&peer_name);
             let drained = free_rc == 0;
-            if drained {
-                shared.engine.unregister_buffers(&source_buffers);
-            } else if free_rc == BATCH_CLEANUP_DEFERRED {
-                // Keep buffers alive until engine teardown if Mooncake deferred cleanup.
+            if !drained || free_rc == BATCH_CLEANUP_DEFERRED {
+                // Keep backing slabs alive until engine teardown if Mooncake deferred cleanup.
                 shared
-                    .quarantined_buffers
+                    .quarantined_pinned
                     .lock()
                     .unwrap()
-                    .extend(source_buffers);
-            } else {
-                shared
-                    .quarantined_buffers
-                    .lock()
-                    .unwrap()
-                    .extend(source_buffers);
+                    .extend(pinned_backings);
             }
             let _ = shared.tx.send(TransferEvent::Failed {
                 transfer,

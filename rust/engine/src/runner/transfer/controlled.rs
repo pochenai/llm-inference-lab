@@ -5,7 +5,10 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
 };
 
 use serde::{Deserialize, Serialize};
@@ -14,8 +17,8 @@ use tokio::sync::mpsc;
 use super::{
     backend::TransferBackend,
     types::{
-        LocalRegions, OwnedHostBuffer, ReceiveDescriptor, TransferError, TransferEvent, TransferId,
-        TransferManifest, TransferRole,
+        LocalRegions, MemoryKind, MemoryPoolDesc, OwnedHostBuffer, ReceiveDescriptor,
+        RegistrationId, TransferError, TransferEvent, TransferId, TransferManifest, TransferRole,
     },
 };
 
@@ -27,15 +30,32 @@ struct ControlledOpaque {
     registration_id: u64,
 }
 
+#[derive(Clone)]
+struct HostRegionPin {
+    backing: Arc<OwnedHostBuffer>,
+    offset: usize,
+    byte_len: usize,
+}
+
+impl HostRegionPin {
+    fn as_slice(&self) -> &[u8] {
+        &self.backing.as_slice()[self.offset..self.offset + self.byte_len]
+    }
+
+    unsafe fn as_mut_ptr_for_backend(&self) -> *mut u8 {
+        self.backing.as_mut_ptr_for_backend().add(self.offset)
+    }
+}
+
 struct RegisteredDest {
     registration_id: u64,
-    buffers: Vec<Arc<OwnedHostBuffer>>,
+    regions: Vec<HostRegionPin>,
     tx: mpsc::UnboundedSender<TransferEvent>,
 }
 
 struct PendingSubmission {
     manifest: TransferManifest,
-    source_buffers: Vec<Arc<OwnedHostBuffer>>,
+    source_regions: Vec<HostRegionPin>,
     source_tx: mpsc::UnboundedSender<TransferEvent>,
     destination_endpoint: u64,
     registration_id: u64,
@@ -76,6 +96,9 @@ impl ControlledTransferHub {
             tx,
             rx: Mutex::new(Some(rx)),
             faults: Mutex::new(InjectedFaults::default()),
+            pools: Mutex::new(HashMap::new()),
+            next_pool_id: AtomicU64::new(1),
+            pool_registrations: AtomicUsize::new(0),
         }
     }
 
@@ -118,18 +141,18 @@ impl ControlledTransferHub {
                 "destination registration generation mismatch".into(),
             ));
         }
-        let dst_buffers = dst.buffers.clone();
+        let dst_regions = dst.regions.clone();
         let dst_tx = dst.tx.clone();
         let pending = guard.pending.get_mut(&transfer).unwrap();
         let mut total = 0usize;
         for b in &pending.manifest.blocks {
-            let src = &pending.source_buffers[b.source_region].as_slice()
+            let src = &pending.source_regions[b.source_region].as_slice()
                 [b.source_offset..b.source_offset + b.byte_len];
             // SAFETY: destination buffer is registered and exclusively reserved
             // by `TransferRuntime` until `take_ready` after `DestinationReady`.
             let dst_slice = unsafe {
                 std::slice::from_raw_parts_mut(
-                    dst_buffers[b.destination_region]
+                    dst_regions[b.destination_region]
                         .as_mut_ptr_for_backend()
                         .add(b.destination_offset),
                     b.byte_len,
@@ -159,7 +182,7 @@ impl ControlledTransferHub {
             0
         };
         pending.source_drained = true;
-        pending.source_buffers.clear();
+        pending.source_regions.clear();
         let _ = pending.source_tx.send(TransferEvent::SourceDrained {
             transfer,
             transferred_bytes,
@@ -211,7 +234,7 @@ impl ControlledTransferHub {
                 let tx = pending.source_tx.clone();
                 if drained {
                     pending.source_drained = true;
-                    pending.source_buffers.clear();
+                    pending.source_regions.clear();
                 }
                 let _ = tx.send(TransferEvent::Failed {
                     transfer,
@@ -279,11 +302,18 @@ pub struct ControlledTransferBackend {
     tx: mpsc::UnboundedSender<TransferEvent>,
     rx: Mutex<Option<mpsc::UnboundedReceiver<TransferEvent>>>,
     faults: Mutex<InjectedFaults>,
+    pools: Mutex<HashMap<RegistrationId, MemoryPoolDesc>>,
+    next_pool_id: AtomicU64,
+    pool_registrations: AtomicUsize,
 }
 
 impl ControlledTransferBackend {
     pub fn endpoint_id(&self) -> u64 {
         self.endpoint_id
+    }
+
+    pub fn pool_registration_count(&self) -> usize {
+        self.pool_registrations.load(Ordering::Acquire)
     }
 
     pub fn inject_next_register_error(&self, message: impl Into<String>) {
@@ -293,11 +323,73 @@ impl ControlledTransferBackend {
     pub fn inject_next_submit_error(&self, message: impl Into<String>) {
         self.faults.lock().unwrap().fail_next_submit = Some(message.into());
     }
+
+    fn pin_and_validate_regions(
+        &self,
+        regions: &LocalRegions,
+    ) -> Result<Vec<HostRegionPin>, TransferError> {
+        let pools = self.pools.lock().unwrap();
+        let mut pins = Vec::with_capacity(regions.regions().len());
+        for r in regions.regions() {
+            if !self.supports_memory_kind(r.memory_kind()) {
+                return Err(TransferError::InvalidInput(format!(
+                    "controlled backend does not support {:?} regions",
+                    r.memory_kind()
+                )));
+            }
+            let reg_id = r.registration_id();
+            let pool = pools.get(&reg_id).ok_or_else(|| {
+                TransferError::InvalidInput(format!(
+                    "unknown pre-registered pool handle {}",
+                    reg_id.0
+                ))
+            })?;
+            if pool.memory_kind != r.memory_kind() || !pool.contains(r.addr(), r.byte_len()) {
+                return Err(TransferError::InvalidInput(format!(
+                    "region addr={} len={} outside registered pool {}",
+                    r.addr(),
+                    r.byte_len(),
+                    reg_id.0
+                )));
+            }
+            let (backing, offset, byte_len) = r.host_backing_pin().ok_or_else(|| {
+                TransferError::InvalidInput("controlled backend requires host backing".into())
+            })?;
+            pins.push(HostRegionPin {
+                backing,
+                offset,
+                byte_len,
+            });
+        }
+        Ok(pins)
+    }
 }
 
 impl TransferBackend for ControlledTransferBackend {
     fn backend_name(&self) -> &'static str {
         CONTROLLED_BACKEND_NAME
+    }
+
+    fn supports_memory_kind(&self, kind: MemoryKind) -> bool {
+        matches!(kind, MemoryKind::Host)
+    }
+
+    fn register_memory_pool(&self, desc: MemoryPoolDesc) -> Result<RegistrationId, TransferError> {
+        desc.validate()?;
+        if !self.supports_memory_kind(desc.memory_kind) {
+            return Err(TransferError::InvalidInput(format!(
+                "controlled backend does not support {:?} memory pools",
+                desc.memory_kind
+            )));
+        }
+        let id = RegistrationId(self.next_pool_id.fetch_add(1, Ordering::AcqRel));
+        self.pools.lock().unwrap().insert(id, desc);
+        self.pool_registrations.fetch_add(1, Ordering::AcqRel);
+        Ok(id)
+    }
+
+    fn unregister_memory_pool(&self, id: RegistrationId) {
+        self.pools.lock().unwrap().remove(&id);
     }
 
     fn take_events(&self) -> Result<mpsc::UnboundedReceiver<TransferEvent>, TransferError> {
@@ -316,19 +408,15 @@ impl TransferBackend for ControlledTransferBackend {
         if let Some(msg) = self.faults.lock().unwrap().fail_next_register.take() {
             return Err(TransferError::Backend(msg));
         }
+        let regions = self.pin_and_validate_regions(destination)?;
         let mut guard = self.hub.state.lock().unwrap();
         guard.next_registration += 1;
         let registration_id = guard.next_registration;
-        let buffers = destination
-            .regions()
-            .iter()
-            .map(|r| r.buffer().clone())
-            .collect();
         guard.destinations.insert(
             (self.endpoint_id, manifest.transfer),
             RegisteredDest {
                 registration_id,
-                buffers,
+                regions,
                 tx: self.tx.clone(),
             },
         );
@@ -357,6 +445,7 @@ impl TransferBackend for ControlledTransferBackend {
         destination.validate_against(CONTROLLED_BACKEND_NAME, manifest)?;
         let opaque: ControlledOpaque = serde_json::from_slice(destination.opaque())
             .map_err(|e| TransferError::InvalidInput(format!("corrupt descriptor: {e}")))?;
+        let source_regions = self.pin_and_validate_regions(source)?;
         let mut guard = self.hub.state.lock().unwrap();
         let dst = guard
             .destinations
@@ -367,16 +456,11 @@ impl TransferBackend for ControlledTransferBackend {
                 "stale destination registration".into(),
             ));
         }
-        let source_buffers = source
-            .regions()
-            .iter()
-            .map(|r| r.buffer().clone())
-            .collect();
         guard.pending.insert(
             manifest.transfer,
             PendingSubmission {
                 manifest: manifest.clone(),
-                source_buffers,
+                source_regions,
                 source_tx: self.tx.clone(),
                 destination_endpoint: opaque.endpoint_id,
                 registration_id: opaque.registration_id,

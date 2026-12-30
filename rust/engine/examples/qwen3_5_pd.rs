@@ -48,7 +48,7 @@ use engine::runner::{
         DecodeRunner, DecodeRunnerConfig, PdPeerInfo, PrefillRunner, PrefillRunnerConfig,
         Qwen3_5ShardTransferAdapter, TcpDecodeServer, TcpPrefillServer,
     },
-    transfer::{MooncakeConfig, MooncakeTransferBackend, TransferRuntimeConfig},
+    transfer::{HostStagingPool, MooncakeConfig, MooncakeTransferBackend, TransferRuntimeConfig},
 };
 #[cfg(feature = "mooncake")]
 use std::process::Stdio;
@@ -299,7 +299,13 @@ async fn run_decode_typed<T: WeightElement + ElementType>(
     let policy = cuda_async::device_context::global_policy(devices[0])?;
 
     let backend = MooncakeTransferBackend::new(MooncakeConfig::default())?;
-    let adapter = Arc::new(Qwen3_5ShardTransferAdapter::<T>::for_decode(layout));
+    let slot_bytes = model.max_rank_transfer_bytes(max_seq_len)?;
+    let staging_slots = max_rows * layout.tp_size;
+    let staging_pool = HostStagingPool::new_registered(&backend, staging_slots, slot_bytes)?;
+    let adapter = Arc::new(Qwen3_5ShardTransferAdapter::<T>::for_decode(
+        layout,
+        staging_pool.clone(),
+    ));
     let cancel = CancellationToken::new();
     let local_info = PdPeerInfo {
         tp_size: layout.tp_size,
@@ -329,11 +335,13 @@ async fn run_decode_typed<T: WeightElement + ElementType>(
     )?;
 
     eprintln!(
-        "[decode pid={}] loaded {:?} ({}) in {:.2}s; listening on {}",
+        "[decode pid={}] loaded {:?} ({}) in {:.2}s; staging={}x{}B pre-registered; listening on {}",
         std::process::id(),
         layout,
         dtype.as_str(),
         started.elapsed().as_secs_f64(),
+        staging_pool.num_slots(),
+        staging_pool.slot_bytes(),
         channels.local_addr
     );
     println!("READY decode {}", channels.local_addr);
@@ -344,9 +352,11 @@ async fn run_decode_typed<T: WeightElement + ElementType>(
     let _ = run_handle.await;
     channels.task.abort();
     eprintln!(
-        "[decode pid={}] stopped; pool released={}",
+        "[decode pid={}] stopped; pool released={} staging_free={}/{}",
         std::process::id(),
-        pool.metrics() == initial_metrics
+        pool.metrics() == initial_metrics,
+        staging_pool.free_slots(),
+        staging_pool.num_slots()
     );
     Ok(())
 }
@@ -390,7 +400,14 @@ async fn run_prefill_typed<T: WeightElement + ElementType>(
         ep_size: channels.decode_peer.ep_size,
     };
     let backend = MooncakeTransferBackend::new(MooncakeConfig::default())?;
-    let adapter = Arc::new(Qwen3_5ShardTransferAdapter::<T>::new(layout, dst_layout));
+    let slot_bytes = model.max_rank_transfer_bytes(max_seq_len)?;
+    let staging_slots = max_rows * layout.tp_size;
+    let staging_pool = HostStagingPool::new_registered(&backend, staging_slots, slot_bytes)?;
+    let adapter = Arc::new(Qwen3_5ShardTransferAdapter::<T>::new(
+        layout,
+        dst_layout,
+        staging_pool.clone(),
+    ));
     let prefill = PrefillRunner::new(
         model,
         pool.clone(),
@@ -412,12 +429,14 @@ async fn run_prefill_typed<T: WeightElement + ElementType>(
     )?;
 
     eprintln!(
-        "[prefill pid={}] loaded {:?} -> decode {:?} ({}) in {:.2}s; listening on {}",
+        "[prefill pid={}] loaded {:?} -> decode {:?} ({}) in {:.2}s; staging={}x{}B pre-registered; listening on {}",
         std::process::id(),
         layout,
         dst_layout,
         dtype.as_str(),
         started.elapsed().as_secs_f64(),
+        staging_pool.num_slots(),
+        staging_pool.slot_bytes(),
         channels.local_addr
     );
     println!("READY prefill {}", channels.local_addr);
@@ -428,9 +447,11 @@ async fn run_prefill_typed<T: WeightElement + ElementType>(
     let _ = run_handle.await;
     channels.task.abort();
     eprintln!(
-        "[prefill pid={}] stopped; pool released={}",
+        "[prefill pid={}] stopped; pool released={} staging_free={}/{}",
         std::process::id(),
-        pool.metrics() == initial_metrics
+        pool.metrics() == initial_metrics,
+        staging_pool.free_slots(),
+        staging_pool.num_slots()
     );
     Ok(())
 }

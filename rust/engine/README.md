@@ -1561,13 +1561,24 @@ Commands, raw tests, phase markers and memory CSV are retained under the ignored
 `runner::transfer` defines the replaceable PD transport boundary without leaking
 backend handles into model snapshots or Runner scheduling:
 
-- `OwnedHostBuffer`, `TransferRegion`, `LocalRegions`, `TransferBlock`,
-  `TransferManifest` (validates bounds and rejects overlapping destination writes),
-  opaque versioned `ReceiveDescriptor`, and explicit `TransferEvent`s separating
+- `HostStagingPool`, `StagingLease`, `MemoryKind` (`Host` and future
+  `Device { device_id }`), `MemoryPoolDesc`, `RegistrationId`, `TransferRegion`
+  (pre-registered host pool slices and `TransferRegion::device` for future
+  VRAM pools), `LocalRegions`, `TransferBlock`, `TransferManifest` (validates
+  bounds and rejects overlapping destination writes), opaque versioned
+  `ReceiveDescriptor`, and explicit `TransferEvent`s separating
   `DestinationReady` from `SourceDrained` / `DestinationDrained` and undrained
   `Failed` quarantine.
-- `TransferBackend` + bounded `TransferRuntime` (`max_active_transfers`,
+- `TransferBackend` (`supports_memory_kind`, `register_memory_pool`,
+  `unregister_memory_pool`, `register`, `submit`, `abort`, `release_destination`,
+  `take_events`) + bounded `TransferRuntime` (`max_active_transfers`,
   `max_registered_bytes`, lease retention until explicit drain/ready consumption).
+  All host transfers allocate slices out of a pre-registered `HostStagingPool`
+  slab registered once at startup via `register_memory_pool` (zero per-transfer
+  heap allocation and zero per-transfer `registerLocalMemory` calls), while
+  `MemoryKind::Device` / `TransferRegion::device` keeps the boundary ready for
+  future GPUDirect RDMA / NIXL VRAM pools without changing `TransferRuntime`,
+  `PrefillRunner`, `DecodeRunner`, or `Scheduler`.
 - `ControlledTransferHub` / `ControlledTransferBackend`: deterministic in-process
   test double for delayed completion, independent source drain, abort, and
   fault-injection tests (not a production transport).

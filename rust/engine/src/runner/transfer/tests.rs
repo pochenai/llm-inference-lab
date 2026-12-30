@@ -191,10 +191,13 @@ async fn qwen3_5_copy_plan_blocks_drive_transfer_runtime_without_backend_leakage
     assert!(expected_bytes > 0);
 
     let hub = ControlledTransferHub::new();
-    let mut src_rt =
-        TransferRuntime::new(hub.endpoint(), TransferRuntimeConfig::default()).unwrap();
-    let mut dst_rt =
-        TransferRuntime::new(hub.endpoint(), TransferRuntimeConfig::default()).unwrap();
+    let src_backend = hub.endpoint();
+    let dst_backend = hub.endpoint();
+    let max_slot = src_lens.iter().chain(&dst_lens).copied().max().unwrap();
+    let src_pool = HostStagingPool::new_registered(&src_backend, 2, max_slot).unwrap();
+    let dst_pool = HostStagingPool::new_registered(&dst_backend, 2, max_slot).unwrap();
+    let mut src_rt = TransferRuntime::new(src_backend, TransferRuntimeConfig::default()).unwrap();
+    let mut dst_rt = TransferRuntime::new(dst_backend, TransferRuntimeConfig::default()).unwrap();
 
     let src_data0 = sample_bytes(src_lens[0], 5);
     let src_data1 = sample_bytes(src_lens[1], 11);
@@ -202,8 +205,8 @@ async fn qwen3_5_copy_plan_blocks_drive_transfer_runtime_without_backend_leakage
         .prepare_import(
             manifest.clone(),
             LocalRegions::new(vec![
-                TransferRegion::host(OwnedHostBuffer::new_zeroed(dst_lens[0]).unwrap(), None),
-                TransferRegion::host(OwnedHostBuffer::new_zeroed(dst_lens[1]).unwrap(), None),
+                dst_pool.allocate_zeroed(dst_lens[0], None).unwrap(),
+                dst_pool.allocate_zeroed(dst_lens[1], None).unwrap(),
             ])
             .unwrap(),
         )
@@ -212,8 +215,8 @@ async fn qwen3_5_copy_plan_blocks_drive_transfer_runtime_without_backend_leakage
         .submit_export(
             manifest.clone(),
             LocalRegions::new(vec![
-                TransferRegion::host(OwnedHostBuffer::from_slice(&src_data0).unwrap(), None),
-                TransferRegion::host(OwnedHostBuffer::from_slice(&src_data1).unwrap(), None),
+                src_pool.allocate_from_slice(&src_data0, None).unwrap(),
+                src_pool.allocate_from_slice(&src_data1, None).unwrap(),
             ])
             .unwrap(),
             &desc,
@@ -233,8 +236,12 @@ async fn qwen3_5_copy_plan_blocks_drive_transfer_runtime_without_backend_leakage
 #[tokio::test]
 async fn controlled_transfer_separates_destination_ready_from_source_drain() {
     let hub = ControlledTransferHub::new();
+    let src_backend = hub.endpoint();
+    let dst_backend = hub.endpoint();
+    let src_pool = HostStagingPool::new_registered(&src_backend, 2, 4096).unwrap();
+    let dst_pool = HostStagingPool::new_registered(&dst_backend, 2, 4096).unwrap();
     let mut src_rt = TransferRuntime::new(
-        hub.endpoint(),
+        src_backend,
         TransferRuntimeConfig {
             max_active_transfers: 2,
             max_registered_bytes: 16 * 1024,
@@ -242,7 +249,7 @@ async fn controlled_transfer_separates_destination_ready_from_source_drain() {
     )
     .unwrap();
     let mut dst_rt = TransferRuntime::new(
-        hub.endpoint(),
+        dst_backend,
         TransferRuntimeConfig {
             max_active_transfers: 2,
             max_registered_bytes: 16 * 1024,
@@ -289,11 +296,10 @@ async fn controlled_transfer_separates_destination_ready_from_source_drain() {
     };
 
     let dst_regions = LocalRegions::new(vec![
-        TransferRegion::host(
-            OwnedHostBuffer::new_zeroed(1280).unwrap(),
-            Some(dst_lease.clone()),
-        ),
-        TransferRegion::host(OwnedHostBuffer::new_zeroed(1088).unwrap(), None),
+        dst_pool
+            .allocate_zeroed(1280, Some(dst_lease.clone()))
+            .unwrap(),
+        dst_pool.allocate_zeroed(1088, None).unwrap(),
     ])
     .unwrap();
     drop(dst_lease);
@@ -306,11 +312,10 @@ async fn controlled_transfer_separates_destination_ready_from_source_drain() {
     assert_eq!(wire_desc, desc);
 
     let src_regions = LocalRegions::new(vec![
-        TransferRegion::host(
-            OwnedHostBuffer::from_slice(&src0).unwrap(),
-            Some(src_lease.clone()),
-        ),
-        TransferRegion::host(OwnedHostBuffer::from_slice(&src1).unwrap(), None),
+        src_pool
+            .allocate_from_slice(&src0, Some(src_lease.clone()))
+            .unwrap(),
+        src_pool.allocate_from_slice(&src1, None).unwrap(),
     ])
     .unwrap();
     drop(src_lease);
@@ -357,8 +362,8 @@ async fn controlled_transfer_separates_destination_ready_from_source_drain() {
 
     let ready = dst_rt.take_ready(TransferId(101)).unwrap();
     assert_eq!(ready.received_bytes(), copied);
-    let r0 = ready.regions().regions()[0].buffer().as_slice();
-    let r1 = ready.regions().regions()[1].buffer().as_slice();
+    let r0 = ready.regions().regions()[0].host_slice().unwrap();
+    let r1 = ready.regions().regions()[1].host_slice().unwrap();
     assert_eq!(&r0[0..512], &src1[128..640]);
     assert_eq!(&r0[512..1280], &src0[256..1024]);
     assert!(r1[0..64].iter().all(|&b| b == 0));
@@ -386,8 +391,12 @@ async fn controlled_transfer_separates_destination_ready_from_source_drain() {
 #[tokio::test]
 async fn controlled_transfer_enforces_bounds_quarantine_and_abort_drain() {
     let hub = ControlledTransferHub::new();
+    let src_backend = hub.endpoint();
+    let dst_backend = hub.endpoint();
+    let src_pool = HostStagingPool::new_registered(&src_backend, 4, 4096).unwrap();
+    let dst_pool = HostStagingPool::new_registered(&dst_backend, 4, 4096).unwrap();
     let mut src_rt = TransferRuntime::new(
-        hub.endpoint(),
+        src_backend,
         TransferRuntimeConfig {
             max_active_transfers: 1,
             max_registered_bytes: 4096,
@@ -395,7 +404,7 @@ async fn controlled_transfer_enforces_bounds_quarantine_and_abort_drain() {
     )
     .unwrap();
     let mut dst_rt = TransferRuntime::new(
-        hub.endpoint(),
+        dst_backend,
         TransferRuntimeConfig {
             max_active_transfers: 2,
             max_registered_bytes: 8192,
@@ -413,11 +422,7 @@ async fn controlled_transfer_enforces_bounds_quarantine_and_abort_drain() {
     assert!(dst_rt
         .prepare_import(
             m1.clone(),
-            LocalRegions::new(vec![TransferRegion::host(
-                OwnedHostBuffer::new_zeroed(2048).unwrap(),
-                Some(lease),
-            )])
-            .unwrap(),
+            LocalRegions::new(vec![dst_pool.allocate_zeroed(2048, Some(lease)).unwrap()]).unwrap(),
         )
         .is_err());
     assert!(weak.upgrade().is_none());
@@ -427,22 +432,14 @@ async fn controlled_transfer_enforces_bounds_quarantine_and_abort_drain() {
     let desc1 = dst_rt
         .prepare_import(
             m1.clone(),
-            LocalRegions::new(vec![TransferRegion::host(
-                OwnedHostBuffer::new_zeroed(2048).unwrap(),
-                None,
-            )])
-            .unwrap(),
+            LocalRegions::new(vec![dst_pool.allocate_zeroed(2048, None).unwrap()]).unwrap(),
         )
         .unwrap();
     let m2 = single_block_manifest(2, 2048);
     let desc2 = dst_rt
         .prepare_import(
             m2.clone(),
-            LocalRegions::new(vec![TransferRegion::host(
-                OwnedHostBuffer::new_zeroed(2048).unwrap(),
-                None,
-            )])
-            .unwrap(),
+            LocalRegions::new(vec![dst_pool.allocate_zeroed(2048, None).unwrap()]).unwrap(),
         )
         .unwrap();
 
@@ -455,10 +452,9 @@ async fn controlled_transfer_enforces_bounds_quarantine_and_abort_drain() {
     assert!(src_rt
         .submit_export(
             m1.clone(),
-            LocalRegions::new(vec![TransferRegion::host(
-                OwnedHostBuffer::new_zeroed(2048).unwrap(),
-                Some(src_fail_lease),
-            )])
+            LocalRegions::new(vec![src_pool
+                .allocate_zeroed(2048, Some(src_fail_lease))
+                .unwrap()])
             .unwrap(),
             &desc1,
         )
@@ -472,10 +468,9 @@ async fn controlled_transfer_enforces_bounds_quarantine_and_abort_drain() {
     src_rt
         .submit_export(
             m1.clone(),
-            LocalRegions::new(vec![TransferRegion::host(
-                OwnedHostBuffer::new_zeroed(2048).unwrap(),
-                Some(src1_lease),
-            )])
+            LocalRegions::new(vec![src_pool
+                .allocate_zeroed(2048, Some(src1_lease))
+                .unwrap()])
             .unwrap(),
             &desc1,
         )
@@ -483,11 +478,7 @@ async fn controlled_transfer_enforces_bounds_quarantine_and_abort_drain() {
     assert!(matches!(
         src_rt.submit_export(
             m2.clone(),
-            LocalRegions::new(vec![TransferRegion::host(
-                OwnedHostBuffer::new_zeroed(2048).unwrap(),
-                None,
-            )])
-            .unwrap(),
+            LocalRegions::new(vec![src_pool.allocate_zeroed(2048, None).unwrap()]).unwrap(),
             &desc2,
         ),
         Err(TransferError::CapacityExhausted(_))
@@ -588,13 +579,15 @@ async fn mooncake_two_process_tcp_real_buffer_transfer() {
     let desc1 = ReceiveDescriptor::from_bytes(desc1_json.as_bytes()).unwrap();
     let desc2 = ReceiveDescriptor::from_bytes(desc2_json.as_bytes()).unwrap();
 
+    let src_backend = MooncakeTransferBackend::new(MooncakeConfig {
+        local_hostname: "127.0.0.1:0".into(),
+        transfer_timeout: Duration::from_secs(20),
+        ..Default::default()
+    })
+    .expect("initialize sender Mooncake backend");
+    let src_pool = HostStagingPool::new_registered(&src_backend, 4, 2 * 1024 * 1024).unwrap();
     let mut src_rt = TransferRuntime::new(
-        MooncakeTransferBackend::new(MooncakeConfig {
-            local_hostname: "127.0.0.1:0".into(),
-            transfer_timeout: Duration::from_secs(20),
-            ..Default::default()
-        })
-        .expect("initialize sender Mooncake backend"),
+        src_backend,
         TransferRuntimeConfig {
             max_active_transfers: 2,
             max_registered_bytes: 16 * 1024 * 1024,
@@ -612,8 +605,10 @@ async fn mooncake_two_process_tcp_real_buffer_transfer() {
         .submit_export(
             m1.clone(),
             LocalRegions::new(vec![
-                TransferRegion::host(OwnedHostBuffer::from_slice(&src0).unwrap(), Some(src_lease)),
-                TransferRegion::host(OwnedHostBuffer::from_slice(&src1).unwrap(), None),
+                src_pool
+                    .allocate_from_slice(&src0, Some(src_lease))
+                    .unwrap(),
+                src_pool.allocate_from_slice(&src1, None).unwrap(),
             ])
             .unwrap(),
             &desc1,
@@ -626,11 +621,7 @@ async fn mooncake_two_process_tcp_real_buffer_transfer() {
     src_rt
         .submit_export(
             m2.clone(),
-            LocalRegions::new(vec![TransferRegion::host(
-                OwnedHostBuffer::from_slice(&src2).unwrap(),
-                None,
-            )])
-            .unwrap(),
+            LocalRegions::new(vec![src_pool.allocate_from_slice(&src2, None).unwrap()]).unwrap(),
             &desc2,
         )
         .expect("submit Mooncake transfer 2");
@@ -641,11 +632,7 @@ async fn mooncake_two_process_tcp_real_buffer_transfer() {
     assert!(src_rt
         .submit_export(
             bad_manifest,
-            LocalRegions::new(vec![TransferRegion::host(
-                OwnedHostBuffer::new_zeroed(4096).unwrap(),
-                None,
-            )])
-            .unwrap(),
+            LocalRegions::new(vec![src_pool.allocate_zeroed(4096, None).unwrap()]).unwrap(),
             &desc1,
         )
         .is_err());
@@ -659,6 +646,7 @@ async fn mooncake_two_process_tcp_real_buffer_transfer() {
         assert!(ok, "Mooncake backend event stream closed prematurely");
     }
     assert!(src_weak.upgrade().is_none(), "source lease leaked");
+    assert_eq!(src_pool.used_slots(), 0);
     assert_eq!(
         src_rt.take_terminal(TransferId(1), TransferRole::Source),
         Some(Ok(()))
@@ -687,11 +675,7 @@ async fn mooncake_two_process_tcp_real_buffer_transfer() {
     let dead_desc = ReceiveDescriptor::from_bytes(dead_desc_json.to_string().as_bytes()).unwrap();
     let dead_res = src_rt.submit_export(
         dead_m,
-        LocalRegions::new(vec![TransferRegion::host(
-            OwnedHostBuffer::new_zeroed(4096).unwrap(),
-            None,
-        )])
-        .unwrap(),
+        LocalRegions::new(vec![src_pool.allocate_zeroed(4096, None).unwrap()]).unwrap(),
         &dead_desc,
     );
     if dead_res.is_ok() {
@@ -766,13 +750,15 @@ fn two_proc_manifest_2() -> TransferManifest {
 
 #[cfg(feature = "mooncake")]
 async fn run_mooncake_receiver_child() {
+    let dst_backend = MooncakeTransferBackend::new(MooncakeConfig {
+        local_hostname: "127.0.0.1:0".into(),
+        transfer_timeout: Duration::from_secs(20),
+        ..Default::default()
+    })
+    .expect("initialize receiver Mooncake backend");
+    let dst_pool = HostStagingPool::new_registered(&dst_backend, 4, 1536 * 1024).unwrap();
     let mut dst_rt = TransferRuntime::new(
-        MooncakeTransferBackend::new(MooncakeConfig {
-            local_hostname: "127.0.0.1:0".into(),
-            transfer_timeout: Duration::from_secs(20),
-            ..Default::default()
-        })
-        .expect("initialize receiver Mooncake backend"),
+        dst_backend,
         TransferRuntimeConfig {
             max_active_transfers: 2,
             max_registered_bytes: 16 * 1024 * 1024,
@@ -787,14 +773,10 @@ async fn run_mooncake_receiver_child() {
         .prepare_import(
             m1,
             LocalRegions::new(vec![
-                TransferRegion::host(
-                    OwnedHostBuffer::new_zeroed(1536 * 1024).unwrap(),
-                    Some(dst_lease),
-                ),
-                TransferRegion::host(
-                    OwnedHostBuffer::new_zeroed(1024 * 1024 + 4096).unwrap(),
-                    None,
-                ),
+                dst_pool
+                    .allocate_zeroed(1536 * 1024, Some(dst_lease))
+                    .unwrap(),
+                dst_pool.allocate_zeroed(1024 * 1024 + 4096, None).unwrap(),
             ])
             .unwrap(),
         )
@@ -804,11 +786,7 @@ async fn run_mooncake_receiver_child() {
     let desc2 = dst_rt
         .prepare_import(
             m2,
-            LocalRegions::new(vec![TransferRegion::host(
-                OwnedHostBuffer::new_zeroed(256 * 1024).unwrap(),
-                None,
-            )])
-            .unwrap(),
+            LocalRegions::new(vec![dst_pool.allocate_zeroed(256 * 1024, None).unwrap()]).unwrap(),
         )
         .unwrap();
 
@@ -837,8 +815,8 @@ async fn run_mooncake_receiver_child() {
     let expected1 = sample_bytes(512 * 1024, 71);
     let expected2 = sample_bytes(256 * 1024, 113);
 
-    let got_r0 = r1.regions().regions()[0].buffer().as_slice();
-    let got_r1 = r1.regions().regions()[1].buffer().as_slice();
+    let got_r0 = r1.regions().regions()[0].host_slice().unwrap();
+    let got_r1 = r1.regions().regions()[1].host_slice().unwrap();
     assert_eq!(&got_r0[0..512 * 1024], &expected1[..]);
     assert_eq!(&got_r0[512 * 1024..1536 * 1024], &expected0[0..1024 * 1024]);
     assert!(got_r1[0..4096].iter().all(|&b| b == 0));
@@ -847,12 +825,13 @@ async fn run_mooncake_receiver_child() {
         &expected0[1024 * 1024..2 * 1024 * 1024]
     );
     assert_eq!(
-        r2.regions().regions()[0].buffer().as_slice(),
+        r2.regions().regions()[0].host_slice().unwrap(),
         &expected2[..]
     );
 
     drop((r1, r2));
     assert!(dst_weak.upgrade().is_none(), "destination lease leaked");
+    assert_eq!(dst_pool.used_slots(), 0);
     assert_eq!(dst_rt.metrics(), TransferRuntimeMetrics::default());
 
     // Exercise destination abort & explicit drain cleanup on real Mooncake backend.
@@ -861,10 +840,9 @@ async fn run_mooncake_receiver_child() {
     let _abort_desc = dst_rt
         .prepare_import(
             single_block_manifest(99, 4096),
-            LocalRegions::new(vec![TransferRegion::host(
-                OwnedHostBuffer::new_zeroed(4096).unwrap(),
-                Some(abort_lease),
-            )])
+            LocalRegions::new(vec![dst_pool
+                .allocate_zeroed(4096, Some(abort_lease))
+                .unwrap()])
             .unwrap(),
         )
         .unwrap();
@@ -888,4 +866,252 @@ async fn run_mooncake_receiver_child() {
     let _ = std::io::stdin().read_line(&mut line);
     println!("VERIFIED:OK");
     std::io::stdout().flush().unwrap();
+}
+
+#[test]
+fn pre_registered_host_staging_pool_reuses_slots_and_skips_per_transfer_registration() {
+    let hub = ControlledTransferHub::new();
+    let src_backend = hub.endpoint();
+    let dst_backend = hub.endpoint();
+
+    // Host-only backend cleanly rejects MemoryKind::Device pools and regions (future GPUDirect).
+    let dev_desc = MemoryPoolDesc {
+        base_ptr: 0x1000_0000,
+        byte_len: 4096,
+        memory_kind: MemoryKind::Device { device_id: 0 },
+    };
+    assert!(!src_backend.supports_memory_kind(MemoryKind::Device { device_id: 0 }));
+    assert!(matches!(
+        src_backend.register_memory_pool(dev_desc),
+        Err(TransferError::InvalidInput(_))
+    ));
+    let dev_region =
+        TransferRegion::device(0x1000_0000, 4096, 0, RegistrationId(1), Arc::new(())).unwrap();
+    assert_eq!(
+        dev_region.memory_kind(),
+        MemoryKind::Device { device_id: 0 }
+    );
+    assert_eq!(dev_region.addr(), 0x1000_0000);
+    assert_eq!(dev_region.registration_id(), RegistrationId(1));
+    assert!(dev_region.host_slice().is_none());
+
+    // Pre-register one 2-slot HostStagingPool on each side.
+    let src_pool = HostStagingPool::new_registered(&src_backend, 2, 4096).unwrap();
+    let dst_pool = HostStagingPool::new_registered(&dst_backend, 2, 4096).unwrap();
+    assert_eq!(src_backend.pool_registration_count(), 1);
+    assert_eq!(dst_backend.pool_registration_count(), 1);
+    assert_eq!(src_pool.free_slots(), 2);
+    assert_eq!(dst_pool.free_slots(), 2);
+
+    let mut src_rt = TransferRuntime::new(src_backend, TransferRuntimeConfig::default()).unwrap();
+    let mut dst_rt = TransferRuntime::new(dst_backend, TransferRuntimeConfig::default()).unwrap();
+
+    // Verify TransferRuntime rejects Device regions cleanly on Host-only backends.
+    assert!(matches!(
+        dst_rt.prepare_import(
+            single_block_manifest(77, 4096),
+            LocalRegions::new(vec![dev_region]).unwrap(),
+        ),
+        Err(TransferError::InvalidInput(_))
+    ));
+
+    // Execute two consecutive 2-region transfers reusing the exact same 2-slot pre-registered slabs.
+    for round in 1u64..=2 {
+        let tid = TransferId(round);
+        let payload0 = sample_bytes(3000, (round * 13) as u8);
+        let payload1 = sample_bytes(2048, (round * 29) as u8);
+
+        let mut s0 = src_pool.allocate(payload0.len()).unwrap();
+        s0.as_mut_slice().copy_from_slice(&payload0);
+        let mut s1 = src_pool.allocate(payload1.len()).unwrap();
+        s1.as_mut_slice().copy_from_slice(&payload1);
+        // Pool is now exhausted until regions drain.
+        assert!(matches!(
+            src_pool.allocate(64),
+            Err(TransferError::CapacityExhausted(_))
+        ));
+
+        let extra_lease = Arc::new(());
+        let extra_weak = Arc::downgrade(&extra_lease);
+        let src_regions = LocalRegions::new(vec![
+            s0.into_transfer_region(Some(extra_lease)).unwrap(),
+            s1.into_transfer_region(None).unwrap(),
+        ])
+        .unwrap();
+
+        let d0 = dst_pool.allocate(payload0.len()).unwrap();
+        let d1 = dst_pool.allocate(payload1.len()).unwrap();
+        let dst_regions = LocalRegions::new(vec![
+            d0.into_transfer_region(None).unwrap(),
+            d1.into_transfer_region(None).unwrap(),
+        ])
+        .unwrap();
+
+        let manifest = TransferManifest {
+            transfer: tid,
+            namespace: NS,
+            schema_version: 1,
+            layout_tag: "pool-test".into(),
+            blocks: vec![
+                TransferBlock {
+                    source_region: 0,
+                    source_offset: 0,
+                    destination_region: 0,
+                    destination_offset: 0,
+                    byte_len: payload0.len(),
+                },
+                TransferBlock {
+                    source_region: 1,
+                    source_offset: 0,
+                    destination_region: 1,
+                    destination_offset: 0,
+                    byte_len: payload1.len(),
+                },
+            ],
+        };
+
+        let desc = dst_rt
+            .prepare_import(manifest.clone(), dst_regions)
+            .unwrap();
+        src_rt.submit_export(manifest, src_regions, &desc).unwrap();
+
+        // Still only the single startup pool registration!
+        assert_eq!(src_rt.backend().pool_registration_count(), 1);
+        assert_eq!(dst_rt.backend().pool_registration_count(), 1);
+
+        hub.complete_destination(tid).unwrap();
+        dst_rt.poll_events();
+        let ready = dst_rt.take_ready(tid).unwrap();
+        assert_eq!(
+            ready.regions().regions()[0].host_slice().unwrap(),
+            &payload0[..]
+        );
+        assert_eq!(
+            ready.regions().regions()[1].host_slice().unwrap(),
+            &payload1[..]
+        );
+
+        // Source slots and composed extra lease stay held until SourceDrained!
+        assert_eq!(src_pool.used_slots(), 2);
+        assert!(extra_weak.upgrade().is_some());
+        // Destination slots stay held while ReadyTransfer is live, then return on drop.
+        assert_eq!(dst_pool.used_slots(), 2);
+        drop(ready);
+        assert_eq!(dst_pool.used_slots(), 0);
+
+        hub.drain_source(tid).unwrap();
+        src_rt.poll_events();
+        assert!(src_rt
+            .take_terminal(tid, TransferRole::Source)
+            .unwrap()
+            .is_ok());
+        assert_eq!(src_pool.used_slots(), 0);
+        assert!(
+            extra_weak.upgrade().is_none(),
+            "composed extra lease must release on drain"
+        );
+    }
+}
+
+#[cfg(feature = "mooncake")]
+#[tokio::test]
+#[ignore = "requires built Mooncake libtransfer_engine.so in rust/engine/.deps/mooncake"]
+async fn mooncake_pre_registered_pool_transfers_with_zero_per_transfer_registrations() {
+    let src_backend = MooncakeTransferBackend::new(MooncakeConfig::default()).unwrap();
+    let dst_backend = MooncakeTransferBackend::new(MooncakeConfig::default()).unwrap();
+
+    // Confirm Mooncake TCP backend rejects Device memory pools cleanly until GPUDirect is added.
+    assert!(matches!(
+        src_backend.register_memory_pool(MemoryPoolDesc {
+            base_ptr: 0x1000_0000,
+            byte_len: 4096,
+            memory_kind: MemoryKind::Device { device_id: 0 },
+        }),
+        Err(TransferError::InvalidInput(_))
+    ));
+
+    let src_pool = HostStagingPool::new_registered(&src_backend, 2, 64 * 1024).unwrap();
+    let dst_pool = HostStagingPool::new_registered(&dst_backend, 2, 64 * 1024).unwrap();
+    assert_eq!(src_backend.pool_registration_count(), 1);
+    assert_eq!(dst_backend.pool_registration_count(), 1);
+
+    let mut src_rt = TransferRuntime::new(src_backend, TransferRuntimeConfig::default()).unwrap();
+    let mut dst_rt = TransferRuntime::new(dst_backend, TransferRuntimeConfig::default()).unwrap();
+
+    for round in 1u64..=2 {
+        let tid = TransferId(round);
+        let p0 = sample_bytes(48 * 1024, (round * 17) as u8);
+        let p1 = sample_bytes(32 * 1024, (round * 31) as u8);
+
+        let mut s0 = src_pool.allocate(p0.len()).unwrap();
+        s0.as_mut_slice().copy_from_slice(&p0);
+        let mut s1 = src_pool.allocate(p1.len()).unwrap();
+        s1.as_mut_slice().copy_from_slice(&p1);
+        let src_regions = LocalRegions::new(vec![
+            s0.into_transfer_region(None).unwrap(),
+            s1.into_transfer_region(None).unwrap(),
+        ])
+        .unwrap();
+
+        let d0 = dst_pool.allocate(p0.len()).unwrap();
+        let d1 = dst_pool.allocate(p1.len()).unwrap();
+        let dst_regions = LocalRegions::new(vec![
+            d0.into_transfer_region(None).unwrap(),
+            d1.into_transfer_region(None).unwrap(),
+        ])
+        .unwrap();
+
+        let manifest = TransferManifest {
+            transfer: tid,
+            namespace: NS,
+            schema_version: 1,
+            layout_tag: "mooncake-pool".into(),
+            blocks: vec![
+                TransferBlock {
+                    source_region: 0,
+                    source_offset: 0,
+                    destination_region: 0,
+                    destination_offset: 0,
+                    byte_len: p0.len(),
+                },
+                TransferBlock {
+                    source_region: 1,
+                    source_offset: 0,
+                    destination_region: 1,
+                    destination_offset: 0,
+                    byte_len: p1.len(),
+                },
+            ],
+        };
+
+        let desc = dst_rt
+            .prepare_import(manifest.clone(), dst_regions)
+            .unwrap();
+        src_rt.submit_export(manifest, src_regions, &desc).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while dst_rt.phase(tid, TransferRole::Destination) != Some(TransferPhase::Ready) {
+                assert!(dst_rt.next_event().await);
+            }
+            while src_rt.phase(tid, TransferRole::Source) != Some(TransferPhase::Released) {
+                assert!(src_rt.next_event().await);
+            }
+        })
+        .await
+        .expect("timed out waiting for pre-registered Mooncake transfer");
+
+        let ready = dst_rt.take_ready(tid).unwrap();
+        assert_eq!(ready.regions().regions()[0].host_slice().unwrap(), &p0[..]);
+        assert_eq!(ready.regions().regions()[1].host_slice().unwrap(), &p1[..]);
+        drop(ready);
+
+        assert!(src_rt
+            .take_terminal(tid, TransferRole::Source)
+            .unwrap()
+            .is_ok());
+        assert_eq!(src_pool.used_slots(), 0);
+        assert_eq!(dst_pool.used_slots(), 0);
+        assert_eq!(src_rt.backend().pool_registration_count(), 1);
+        assert_eq!(dst_rt.backend().pool_registration_count(), 1);
+    }
 }

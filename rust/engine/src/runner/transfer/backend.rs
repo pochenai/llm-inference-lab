@@ -5,14 +5,43 @@ use std::collections::HashMap;
 use tokio::sync::mpsc;
 
 use super::types::{
-    LocalRegions, ReceiveDescriptor, TransferError, TransferEvent, TransferId, TransferManifest,
-    TransferPhase, TransferRole,
+    LocalRegions, MemoryKind, MemoryPoolDesc, ReceiveDescriptor, RegistrationId, TransferError,
+    TransferEvent, TransferId, TransferManifest, TransferPhase, TransferRole,
 };
 
 /// Replaceable transport boundary. Backend handles stay private inside
 /// `ReceiveDescriptor` and the backend implementation.
 pub trait TransferBackend: Send + Sync {
     fn backend_name(&self) -> &'static str;
+
+    /// Whether this backend can transfer directly from/to `kind`.
+    /// Host-memory TCP backends support `MemoryKind::Host`; future GPUDirect RDMA
+    /// or NIXL VRAM backends override this to accept `MemoryKind::Device`.
+    fn supports_memory_kind(&self, kind: MemoryKind) -> bool {
+        matches!(kind, MemoryKind::Host)
+    }
+
+    /// Pre-register a contiguous memory pool (host staging slab or future GPU VRAM
+    /// pool) once at startup so per-transfer `register`/`submit` can skip repeated
+    /// memory registration.
+    fn register_memory_pool(&self, desc: MemoryPoolDesc) -> Result<RegistrationId, TransferError> {
+        desc.validate()?;
+        if !self.supports_memory_kind(desc.memory_kind) {
+            return Err(TransferError::InvalidInput(format!(
+                "backend '{}' does not support {:?} memory pools",
+                self.backend_name(),
+                desc.memory_kind
+            )));
+        }
+        Err(TransferError::InvalidInput(format!(
+            "backend '{}' does not implement pre-registered memory pools",
+            self.backend_name()
+        )))
+    }
+
+    /// Unregister a previously registered memory pool once all transfers referencing
+    /// it have drained.
+    fn unregister_memory_pool(&self, _id: RegistrationId) {}
 
     /// Take the backend's event channel once during `TransferRuntime` construction.
     fn take_events(&self) -> Result<mpsc::UnboundedReceiver<TransferEvent>, TransferError>;
@@ -205,6 +234,15 @@ impl<B: TransferBackend> TransferRuntime<B> {
         manifest: TransferManifest,
         destination: LocalRegions,
     ) -> Result<ReceiveDescriptor, TransferError> {
+        for r in destination.regions() {
+            if !self.backend.supports_memory_kind(r.memory_kind()) {
+                return Err(TransferError::InvalidInput(format!(
+                    "backend '{}' does not support {:?} destination regions",
+                    self.backend.backend_name(),
+                    r.memory_kind()
+                )));
+            }
+        }
         let dst_lens = destination.lengths();
         let expected_bytes = manifest.validate(None, Some(&dst_lens))?;
         let reg_bytes = destination.total_bytes()?;
@@ -233,6 +271,15 @@ impl<B: TransferBackend> TransferRuntime<B> {
         source: LocalRegions,
         destination: &ReceiveDescriptor,
     ) -> Result<(), TransferError> {
+        for r in source.regions() {
+            if !self.backend.supports_memory_kind(r.memory_kind()) {
+                return Err(TransferError::InvalidInput(format!(
+                    "backend '{}' does not support {:?} source regions",
+                    self.backend.backend_name(),
+                    r.memory_kind()
+                )));
+            }
+        }
         destination.validate_against(self.backend.backend_name(), &manifest)?;
         let src_lens = source.lengths();
         let expected_bytes =
