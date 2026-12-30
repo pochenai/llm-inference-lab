@@ -24,6 +24,18 @@ class Weights:
         self.device = device
         index = directory / "model.safetensors.index.json"
         self.index: dict[str, str] = json.loads(index.read_text())["weight_map"] if index.exists() else {}
+        self._single_names: set[str] | None = None
+        if not self.index:
+            path = directory / "model.safetensors"
+            with path.open("rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_COPY) as mapped:
+                length = struct.unpack("<Q", mapped[:8])[0]
+                header = json.loads(mapped[8:8 + length])
+                self._single_names = {k for k in header.keys() if k != "__metadata__"}
+
+    def contains(self, name: str) -> bool:
+        if self.index:
+            return name in self.index
+        return self._single_names is not None and name in self._single_names
 
     def get(self, name: str) -> torch.Tensor:
         path = self.directory / self.index.get(name, "model.safetensors")
@@ -31,10 +43,66 @@ class Weights:
             length = struct.unpack("<Q", mapped[:8])[0]
             header = json.loads(mapped[8:8 + length])
             info = header[name]
-            dtype = {"BF16": torch.bfloat16, "F32": torch.float32}[info["dtype"]]
+            dtype = {
+                "BF16": torch.bfloat16,
+                "F32": torch.float32,
+                "F16": torch.float16,
+                "F8_E4M3": torch.float8_e4m3fn,
+            }[info["dtype"]]
             start, end = info["data_offsets"]
-            data = torch.frombuffer(mapped, dtype=dtype, offset=8 + length + start, count=(end-start)//dtype.itemsize).reshape(info["shape"]).clone()
+            raw = torch.frombuffer(mapped, dtype=torch.uint8, offset=8 + length + start, count=end - start)
+            data = raw.view(dtype).reshape(info["shape"]).clone()
         return data.to(self.device)
+
+
+def quantize_act_fp8_1x128(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Independent PyTorch reference for dynamic 1x128 E4M3FN activation quantization."""
+    orig_shape = x.shape
+    k = orig_shape[-1]
+    x2 = x.reshape(-1, k).float()
+    rows = x2.shape[0]
+    pad = (-k) % 128
+    if pad:
+        x2 = F.pad(x2, (0, pad))
+    groups = x2.reshape(rows, -1, 128)
+    amax = groups.abs().amax(dim=-1, keepdim=True).clamp(min=1e-10)
+    # Use a tensor divisor so PyTorch CUDA emits exact IEEE FP32 division
+    # (`div.rn.f32`) matching CPU and cuTile rather than `amax * (1.0f / 448.0f)`.
+    fp8_max = torch.tensor(448.0, device=x.device, dtype=torch.float32)
+    scales = amax / fp8_max
+    q = (groups / scales).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    if pad:
+        q = q.reshape(rows, -1)[:, :k]
+    else:
+        q = q.reshape(rows, k)
+    return q, scales.squeeze(-1)
+
+
+def block_fp8_linear(
+    x: torch.Tensor,
+    weight_fp8: torch.Tensor,
+    scale_inv: torch.Tensor,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Independent PyTorch W8A8 128x128 block-scaled FP8 linear reference."""
+    orig_shape = x.shape
+    k = orig_shape[-1]
+    n = weight_fp8.shape[0]
+    x_q, x_s = quantize_act_fp8_1x128(x)
+    x2 = x_q.float().reshape(-1, k)
+    w2 = weight_fp8.float()
+    w_s = scale_inv.float()
+    rows = x2.shape[0]
+    kb = (k + 127) // 128
+    acc = torch.zeros((rows, n), device=x.device, dtype=torch.float32)
+    for b in range(kb):
+        k0 = b * 128
+        k1 = min(k0 + 128, k)
+        partial = x2[:, k0:k1] @ w2[:, k0:k1].T
+        # Expand per-128-row weight scale to match N columns.
+        ws_col = w_s[:, b].repeat_interleave(128)[:n]
+        acc = acc + partial * x_s[:, b:b + 1] * ws_col[None, :]
+    return acc.to(out_dtype).reshape(*orig_shape[:-1], n)
 
 
 def save_weights(path: Path, weights: dict[str, torch.Tensor]) -> None:
@@ -113,12 +181,19 @@ def reference(directory: Path, ids: list[int], device: str, trace_dir: Path | No
     def norm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
         return (x.float()*torch.rsqrt(x.float().square().mean(-1,keepdim=True)+eps)*(1+w.float())).to(x.dtype)
 
+    def proj(inp: torch.Tensor, name: str) -> torch.Tensor:
+        w = weights.get(name)
+        if w.dtype == torch.float8_e4m3fn:
+            s = weights.get(f"{name}_scale_inv")
+            return block_fp8_linear(inp, w, s, inp.dtype)
+        return F.linear(inp, w)
+
     for layer, kind in enumerate(c["layer_types"]):
         p = f"model.language_model.layers.{layer}"
         n = norm(x, weights.get(f"{p}.input_layernorm.weight"))
         capture(n,layer,"norm")
         if kind == "linear_attention":
-            qkv = F.linear(n, weights.get(f"{p}.linear_attn.in_proj_qkv.weight"))
+            qkv = proj(n, f"{p}.linear_attn.in_proj_qkv.weight")
             channels = qkv.shape[-1]
             # Accumulate convolution and SiLU before the BF16 store, like causal_conv1d.
             convolved = F.silu(F.conv1d(qkv.float().T.unsqueeze(0), weights.get(f"{p}.linear_attn.conv1d.weight").float(), padding=3, groups=channels)[0,:,:len(ids)].T).to(x.dtype)
@@ -128,8 +203,8 @@ def reference(directory: Path, ids: list[int], device: str, trace_dir: Path | No
             q = q*torch.rsqrt(q.square().sum(-1,keepdim=True)+1e-6)/math.sqrt(128)
             k = k*torch.rsqrt(k.square().sum(-1,keepdim=True)+1e-6)
             v = v.reshape(-1,vh,128).float()
-            a = F.linear(n,weights.get(f"{p}.linear_attn.in_proj_a.weight")).float()
-            b = F.linear(n,weights.get(f"{p}.linear_attn.in_proj_b.weight")).sigmoid().float()
+            a = proj(n, f"{p}.linear_attn.in_proj_a.weight").float()
+            b = proj(n, f"{p}.linear_attn.in_proj_b.weight").sigmoid().float()
             g = -weights.get(f"{p}.linear_attn.A_log").float().exp()*F.softplus(a+weights.get(f"{p}.linear_attn.dt_bias").float())
             state = torch.zeros(vh,128,128,device=device)
             outputs: list[torch.Tensor] = []
@@ -140,15 +215,15 @@ def reference(directory: Path, ids: list[int], device: str, trace_dir: Path | No
                 outputs.append((state*q[t,:,:,None]).sum(-2))
             core = torch.stack(outputs).to(x.dtype).float()
             core = (core*torch.rsqrt(core.square().mean(-1,keepdim=True)+eps)).to(x.dtype)
-            z = F.linear(n,weights.get(f"{p}.linear_attn.in_proj_z.weight")).reshape(-1,vh,128)
+            z = proj(n, f"{p}.linear_attn.in_proj_z.weight").reshape(-1,vh,128)
             core = (core*weights.get(f"{p}.linear_attn.norm.weight")*F.silu(z.float())).to(x.dtype)
-            mixed = F.linear(core.flatten(1),weights.get(f"{p}.linear_attn.out_proj.weight"))
+            mixed = proj(core.flatten(1), f"{p}.linear_attn.out_proj.weight")
         else:
             qh, kvh, d = c["num_attention_heads"], c["num_key_value_heads"], c["head_dim"]
-            q, gate = F.linear(n,weights.get(f"{p}.self_attn.q_proj.weight")).reshape(-1,qh,2*d).chunk(2,-1)
+            q, gate = proj(n, f"{p}.self_attn.q_proj.weight").reshape(-1,qh,2*d).chunk(2,-1)
             q = norm(q,weights.get(f"{p}.self_attn.q_norm.weight"))
-            k = norm(F.linear(n,weights.get(f"{p}.self_attn.k_proj.weight")).reshape(-1,kvh,d),weights.get(f"{p}.self_attn.k_norm.weight"))
-            v = F.linear(n,weights.get(f"{p}.self_attn.v_proj.weight")).reshape(-1,kvh,d)
+            k = norm(proj(n, f"{p}.self_attn.k_proj.weight").reshape(-1,kvh,d),weights.get(f"{p}.self_attn.k_norm.weight"))
+            v = proj(n, f"{p}.self_attn.v_proj.weight").reshape(-1,kvh,d)
             freq = c["rope_parameters"]["rope_theta"]**(-torch.arange(0,64,2,device=device).float()/64)
             angle = torch.arange(len(ids),device=device).float()[:,None]*freq
             co = torch.cat([angle,angle],-1).cos().to(x.dtype)[:,None,:]
@@ -163,30 +238,47 @@ def reference(directory: Path, ids: list[int], device: str, trace_dir: Path | No
             mask = torch.ones(len(ids),len(ids),device=device,dtype=torch.bool).triu(1)
             scores.masked_fill_(mask, -torch.inf)
             attended = torch.einsum("hts,shd->thd",scores.softmax(-1),v.float()).to(x.dtype)
-            mixed = F.linear((attended*gate.sigmoid()).flatten(1),weights.get(f"{p}.self_attn.o_proj.weight"))
+            mixed = proj((attended*gate.sigmoid()).flatten(1), f"{p}.self_attn.o_proj.weight")
         capture(mixed,layer,"mixed")
         x = x+mixed
         n = norm(x, weights.get(f"{p}.post_attention_layernorm.weight"))
-        router = F.linear(n,weights.get(f"{p}.mlp.gate.weight"))
+        router = proj(n, f"{p}.mlp.gate.weight")
         capture(router,layer,"router")
         # torch.topk does not promise stable tied indices; match the engine's
         # explicit lowest-index tie policy with an independent stable sort.
         selected = router.float().argsort(dim=-1,descending=True,stable=True)[:,:c["num_experts_per_tok"]]
         scores = router.float().softmax(-1).gather(-1,selected)
         scores = (scores/scores.sum(-1,keepdim=True)).to(x.dtype)
-        gu = weights.get(f"{p}.mlp.experts.gate_up_proj")
-        down = weights.get(f"{p}.mlp.experts.down_proj")
         routed = torch.zeros_like(n,dtype=torch.float32)
-        for token in range(len(ids)):
-            for rank in range(c["num_experts_per_tok"]):
-                expert = selected[token,rank].item()
-                g,u = F.linear(n[token],gu[expert]).chunk(2,-1)
-                out = F.linear(F.silu(g)*u,down[expert])
-                routed[token] += (out*scores[token,rank]).float()
-        g = F.linear(n,weights.get(f"{p}.mlp.shared_expert.gate_proj.weight"))
-        u = F.linear(n,weights.get(f"{p}.mlp.shared_expert.up_proj.weight"))
-        shared = F.linear(F.silu(g)*u,weights.get(f"{p}.mlp.shared_expert.down_proj.weight"))
-        shared *= F.linear(n,weights.get(f"{p}.mlp.shared_expert_gate.weight")).sigmoid()
+        fused_gu_name = f"{p}.mlp.experts.gate_up_proj"
+        if weights.contains(fused_gu_name):
+            gu = weights.get(fused_gu_name)
+            down = weights.get(f"{p}.mlp.experts.down_proj")
+            gu_s = weights.get(f"{fused_gu_name}_scale_inv") if gu.dtype == torch.float8_e4m3fn else None
+            dn_s = weights.get(f"{p}.mlp.experts.down_proj_scale_inv") if down.dtype == torch.float8_e4m3fn else None
+            for token in range(len(ids)):
+                for rank in range(c["num_experts_per_tok"]):
+                    expert = int(selected[token,rank].item())
+                    if gu_s is not None and dn_s is not None:
+                        g,u = block_fp8_linear(n[token:token+1], gu[expert], gu_s[expert], x.dtype).squeeze(0).chunk(2,-1)
+                        out = block_fp8_linear((F.silu(g)*u).unsqueeze(0), down[expert], dn_s[expert], x.dtype).squeeze(0)
+                    else:
+                        g,u = F.linear(n[token],gu[expert]).chunk(2,-1)
+                        out = F.linear(F.silu(g)*u,down[expert])
+                    routed[token] += (out*scores[token,rank]).float()
+        else:
+            # Per-expert 2D layout (official Qwen3.5-35B-A3B-FP8): load only selected experts!
+            for token in range(len(ids)):
+                for rank in range(c["num_experts_per_tok"]):
+                    expert = int(selected[token,rank].item())
+                    g = proj(n[token:token+1], f"{p}.mlp.experts.{expert}.gate_proj.weight").squeeze(0)
+                    u = proj(n[token:token+1], f"{p}.mlp.experts.{expert}.up_proj.weight").squeeze(0)
+                    out = proj((F.silu(g)*u).unsqueeze(0), f"{p}.mlp.experts.{expert}.down_proj.weight").squeeze(0)
+                    routed[token] += (out*scores[token,rank]).float()
+        g = proj(n, f"{p}.mlp.shared_expert.gate_proj.weight")
+        u = proj(n, f"{p}.mlp.shared_expert.up_proj.weight")
+        shared = proj(F.silu(g)*u, f"{p}.mlp.shared_expert.down_proj.weight")
+        shared *= proj(n, f"{p}.mlp.shared_expert_gate.weight").sigmoid()
         x = x + (routed.to(x.dtype)+shared)
         capture(x,layer,"hidden")
         print(f"reference layer {layer+1}/{len(c['layer_types'])}",flush=True)

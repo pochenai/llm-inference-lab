@@ -62,7 +62,7 @@ async fn main() -> Result<()> {
     let initial = pool.metrics();
     println!(
         "{}",
-        json!({"event":"loaded", "dtype":"bf16", "batch_size":1, "input_tokens":args.tokens, "output_tokens":args.output_tokens, "weight_bytes":model.weight_bytes(), "gpu_feedback":false, "logits_validation":true, "cuda_graph":args.cuda_graph, "cpu_affinity":std::fs::read_to_string("/proc/self/status")?.lines().find(|line| line.starts_with("Cpus_allowed_list:")).unwrap_or("")})
+        json!({"event":"loaded", "dtype":"bf16", "weight_dtype": if model.config().is_fp8() { "fp8" } else { "bf16" }, "quantized": model.config().is_fp8(), "batch_size":1, "input_tokens":args.tokens, "output_tokens":args.output_tokens, "weight_bytes":model.weight_bytes(), "gpu_feedback":false, "logits_validation":true, "cuda_graph":args.cuda_graph, "cpu_affinity":std::fs::read_to_string("/proc/self/status")?.lines().find(|line| line.starts_with("Cpus_allowed_list:")).unwrap_or("")})
     );
     let mut expected = None;
     for iteration in 0..samples {

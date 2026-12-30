@@ -16,7 +16,7 @@ use cutile::{
     DType,
 };
 use memmap2::{Mmap, MmapOptions};
-use safetensors::{Dtype, SafeTensors};
+use safetensors::{tensor::Metadata, Dtype, SafeTensors};
 use serde::{de::DeserializeOwned, Deserialize};
 use tokenizers::Tokenizer;
 
@@ -139,12 +139,42 @@ struct SafetensorsIndex {
     weight_map: HashMap<String, String>,
 }
 
+struct MappedShard {
+    mmap: Mmap,
+    data_offset: usize,
+    metadata: Metadata,
+}
+
+impl MappedShard {
+    fn open(path: &Path) -> Result<Self> {
+        let mmap = map_weights(path)?;
+        let (header_len, metadata) = SafeTensors::read_metadata(&mmap)
+            .with_context(|| format!("invalid Safetensors shard {}", path.display()))?;
+        let data_offset = 8usize
+            .checked_add(header_len)
+            .context("Safetensors header length overflow")?;
+        Ok(Self {
+            mmap,
+            data_offset,
+            metadata,
+        })
+    }
+
+    fn tensor_info(&self, name: &str) -> Option<(Dtype, &[usize], &[u8])> {
+        let info = self.metadata.info(name)?;
+        let start = self.data_offset.checked_add(info.data_offsets.0)?;
+        let end = self.data_offset.checked_add(info.data_offsets.1)?;
+        let bytes = self.mmap.get(start..end)?;
+        Some((info.dtype, info.shape.as_slice(), bytes))
+    }
+}
+
 pub struct WeightLoader {
     model_dir: PathBuf,
     // Tensor name -> weight filename, for both single-file and sharded models.
     weight_map: HashMap<String, String>,
-    // Weight filename -> read-only CPU mapping of that Safetensors file.
-    shards: HashMap<String, Mmap>,
+    // Weight filename -> read-only CPU mapping and cached header metadata.
+    shards: HashMap<String, MappedShard>,
 }
 
 impl WeightLoader {
@@ -170,19 +200,19 @@ impl WeightLoader {
                             .is_some_and(|extension| extension == "safetensors"),
                     "invalid Safetensors shard path: {name}"
                 );
-                shards.insert(name.clone(), map_weights(&model_dir.join(name))?);
+                shards.insert(name.clone(), MappedShard::open(&model_dir.join(name))?);
             }
             (index.weight_map, shards)
         } else {
             let name = "model.safetensors".to_string();
-            let mmap = map_weights(&model_dir.join(&name))?;
-            let tensors = SafeTensors::deserialize(&mmap).context("invalid model.safetensors")?;
-            let weight_map = tensors
-                .names()
-                .into_iter()
-                .map(|key| (key.to_owned(), name.clone()))
+            let shard = MappedShard::open(&model_dir.join(&name))?;
+            let weight_map = shard
+                .metadata
+                .tensors()
+                .into_keys()
+                .map(|key| (key, name.clone()))
                 .collect();
-            (weight_map, HashMap::from([(name, mmap)]))
+            (weight_map, HashMap::from([(name, shard)]))
         };
         Ok(Self {
             model_dir: model_dir.to_path_buf(),
@@ -210,23 +240,54 @@ impl WeightLoader {
             .map_err(|error| anyhow::anyhow!("failed to load {}: {error}", path.display()))
     }
 
-    /// Load weights into an explicit destination dtype, independent of file dtype.
-    pub fn load_host<T: WeightElement>(&self, name: &str) -> Result<HostTensor<T>> {
-        let shard = self
+    pub fn contains(&self, name: &str) -> bool {
+        self.weight_map.contains_key(name)
+    }
+
+    pub fn tensor_names(&self) -> impl Iterator<Item = &str> {
+        self.weight_map.keys().map(String::as_str)
+    }
+
+    fn tensor_slice(&self, name: &str) -> Result<(Dtype, &[usize], &[u8])> {
+        let shard_name = self
             .weight_map
             .get(name)
             .with_context(|| format!("tensor {name:?} not found"))?;
-        let mmap = self.shards.get(shard).context("missing mapped shard")?;
-        let tensors =
-            SafeTensors::deserialize(mmap).with_context(|| format!("invalid shard {shard}"))?;
-        let tensor = tensors
-            .tensor(name)
-            .with_context(|| format!("tensor {name:?} missing from {shard}"))?;
-        let data = T::decode_weights(tensor.dtype(), tensor.data())
+        let shard = self
+            .shards
+            .get(shard_name)
+            .context("missing mapped shard")?;
+        shard
+            .tensor_info(name)
+            .with_context(|| format!("tensor {name:?} missing from {shard_name}"))
+    }
+
+    pub fn tensor_metadata(&self, name: &str) -> Result<(Dtype, Vec<usize>)> {
+        let (dtype, shape, _) = self.tensor_slice(name)?;
+        Ok((dtype, shape.to_vec()))
+    }
+
+    /// Load raw OCP E4M3FN FP8 tensor bytes without expanding to BF16/FP32.
+    pub fn load_host_fp8(&self, name: &str) -> Result<HostTensor<u8>> {
+        let (dtype, shape, bytes) = self.tensor_slice(name)?;
+        ensure!(
+            dtype == Dtype::F8_E4M3,
+            "tensor {name:?}: expected F8_E4M3, got {dtype:?}"
+        );
+        Ok(HostTensor {
+            data: bytes.to_vec(),
+            shape: shape.to_vec(),
+        })
+    }
+
+    /// Load weights into an explicit destination dtype, independent of file dtype.
+    pub fn load_host<T: WeightElement>(&self, name: &str) -> Result<HostTensor<T>> {
+        let (dtype, shape, bytes) = self.tensor_slice(name)?;
+        let data = T::decode_weights(dtype, bytes)
             .with_context(|| format!("failed to decode tensor {name:?}"))?;
         Ok(HostTensor {
             data,
-            shape: tensor.shape().to_vec(),
+            shape: shape.to_vec(),
         })
     }
 
@@ -523,6 +584,33 @@ mod tests {
         assert!(matches!(config.eos_token_id, Some(EosTokenId::Many(ids)) if ids == vec![1,2]));
         fs::write(dir.path().join("generation_config.json"), "invalid JSON")?;
         assert!(loader.generation_config().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn loads_raw_fp8_bytes_and_metadata_without_widening() -> Result<()> {
+        let dir = TempDir::new()?;
+        let fp8_bytes = vec![0x00u8, 0x38, 0xB8, 0x7E]; // 0.0, 1.0, -1.0, 448.0
+        write_tensor(
+            &dir.path().join("model.safetensors"),
+            "proj.weight",
+            Dtype::F8_E4M3,
+            vec![2, 2],
+            &fp8_bytes,
+        )?;
+        let loader = WeightLoader::new(dir.path())?;
+        assert!(loader.contains("proj.weight"));
+        assert!(!loader.contains("proj.missing"));
+        assert_eq!(
+            loader.tensor_metadata("proj.weight")?,
+            (Dtype::F8_E4M3, vec![2, 2])
+        );
+        let host = loader.load_host_fp8("proj.weight")?;
+        assert_eq!(host.shape, vec![2, 2]);
+        assert_eq!(host.data, fp8_bytes);
+        // Floating-point WeightElement loaders must still reject raw FP8 tensors.
+        assert!(loader.load_host::<bf16>("proj.weight").is_err());
+        assert!(loader.load_host::<f32>("proj.weight").is_err());
         Ok(())
     }
 }

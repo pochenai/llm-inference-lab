@@ -37,13 +37,68 @@ pub enum Qwen3_5RopeType {
     Default,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct Qwen3_5QuantizationConfig {
+    pub quant_method: String,
+    pub activation_scheme: String,
+    #[serde(default)]
+    pub weight_per_tensor: bool,
+    #[serde(default)]
+    pub act_per_tensor: bool,
+    pub weight_block_size: [usize; 2],
+    #[serde(default)]
+    pub modules_to_not_convert: Vec<String>,
+}
+
+impl Qwen3_5QuantizationConfig {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.quant_method == "fp8",
+            "unsupported quantization method {:?}",
+            self.quant_method
+        );
+        ensure!(
+            self.activation_scheme == "dynamic",
+            "unsupported FP8 activation scheme {:?}",
+            self.activation_scheme
+        );
+        ensure!(
+            !self.weight_per_tensor && !self.act_per_tensor,
+            "only block-wise FP8 weights and per-token-group dynamic activations are supported"
+        );
+        ensure!(
+            self.weight_block_size == [128, 128],
+            "only [128, 128] FP8 weight_block_size is supported, got {:?}",
+            self.weight_block_size
+        );
+        Ok(())
+    }
+
+    /// Returns true if a module or tensor name (e.g. `...mlp.gate.weight` or `lm_head.weight`)
+    /// is declared unquantized in `modules_to_not_convert`.
+    pub fn is_excluded(&self, tensor_or_module_name: &str) -> bool {
+        let module_name = tensor_or_module_name
+            .strip_suffix(".weight")
+            .unwrap_or(tensor_or_module_name);
+        self.modules_to_not_convert
+            .iter()
+            .any(|entry| entry == module_name || entry == tensor_or_module_name)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Qwen3_5Config {
     pub model_type: Qwen3_5ModelType,
     pub tie_word_embeddings: bool,
     pub text_config: Qwen3_5TextConfig,
     #[serde(default)]
-    quantization_config: Option<serde_json::Value>,
+    pub quantization_config: Option<Qwen3_5QuantizationConfig>,
+}
+
+impl Qwen3_5Config {
+    pub fn is_fp8(&self) -> bool {
+        self.quantization_config.is_some()
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -74,6 +129,10 @@ pub struct Qwen3_5TextConfig {
     pub hidden_act: Qwen3_5HiddenAct,
     pub mlp_only_layers: Vec<usize>,
     pub dtype: Qwen3_5Dtype,
+    #[serde(default)]
+    pub mtp_num_hidden_layers: Option<usize>,
+    #[serde(default)]
+    pub mtp_use_dedicated_embeddings: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -108,10 +167,9 @@ impl Qwen3_5Config {
             self.model_type == Qwen3_5ModelType::Moe && c.model_type == Qwen3_5ModelType::MoeText,
             "expected Qwen3.5 MoE configuration"
         );
-        ensure!(
-            self.quantization_config.is_none(),
-            "only the unquantized BF16 checkpoint is supported"
-        );
+        if let Some(quant) = &self.quantization_config {
+            quant.validate()?;
+        }
         ensure!(
             !self.tie_word_embeddings
                 && !c.attention_bias
@@ -322,8 +380,54 @@ pub(super) mod tests {
         c.text_config.linear_num_key_heads = 0;
         assert!(c.validate().is_err());
         let mut c = config();
-        c.quantization_config = Some(serde_json::json!({"quant_method":"fp8"}));
+        c.quantization_config = Some(Qwen3_5QuantizationConfig {
+            quant_method: "awq".into(),
+            activation_scheme: "dynamic".into(),
+            weight_per_tensor: false,
+            act_per_tensor: false,
+            weight_block_size: [128, 128],
+            modules_to_not_convert: vec![],
+        });
         assert!(c.validate().is_err());
+        let mut c = config();
+        c.quantization_config = Some(Qwen3_5QuantizationConfig {
+            quant_method: "fp8".into(),
+            activation_scheme: "dynamic".into(),
+            weight_per_tensor: false,
+            act_per_tensor: false,
+            weight_block_size: [64, 64],
+            modules_to_not_convert: vec![],
+        });
+        assert!(c.validate().is_err());
+        let mut c = config();
+        c.quantization_config = Some(Qwen3_5QuantizationConfig {
+            quant_method: "fp8".into(),
+            activation_scheme: "dynamic".into(),
+            weight_per_tensor: false,
+            act_per_tensor: false,
+            weight_block_size: [128, 128],
+            modules_to_not_convert: vec![
+                "lm_head".into(),
+                "model.language_model.layers.0.mlp.gate".into(),
+            ],
+        });
+        c.validate().unwrap();
+        assert!(c.is_fp8());
+        assert!(c
+            .quantization_config
+            .as_ref()
+            .unwrap()
+            .is_excluded("lm_head.weight"));
+        assert!(c
+            .quantization_config
+            .as_ref()
+            .unwrap()
+            .is_excluded("model.language_model.layers.0.mlp.gate.weight"));
+        assert!(!c
+            .quantization_config
+            .as_ref()
+            .unwrap()
+            .is_excluded("model.language_model.layers.0.linear_attn.in_proj_qkv.weight"));
         let mut c = config();
         c.text_config.layer_types.pop();
         assert!(c.validate().is_err());

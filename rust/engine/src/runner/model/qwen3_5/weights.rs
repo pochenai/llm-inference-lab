@@ -46,6 +46,61 @@ impl<T: DType> FrozenWeight<T> {
         Ok(Self { tensor })
     }
 }
+
+/// Block-scaled FP8 (OCP E4M3FN) weight stored as raw `u8` bytes paired with
+/// FP32 `weight_scale_inv` (`[ceil(N / block_n), ceil(K / block_k)]`).
+///
+/// Storing weights as `u8` preserves the exact 1-byte/element footprint without
+/// expanding to BF16 and keeps kernels compatible with `sm_89` (RTX 4090) and
+/// newer architectures via bit-exact in-register E4M3FN -> BF16 decode.
+#[derive(Clone)]
+pub(super) struct Fp8BlockWeight {
+    pub weight: FrozenWeight<u8>,
+    pub scale_inv: FrozenWeight<f32>,
+}
+
+impl Fp8BlockWeight {
+    pub fn shape(&self) -> &[i32] {
+        self.weight.shape()
+    }
+}
+
+/// Per-projection weight representation allowing unquantized excluded modules
+/// (`Dense`) and 128x128 block-scaled FP8 projections (`Fp8Block`) to coexist
+/// inside the same `Qwen3_5Engine<T>` without altering activation/state types.
+pub(super) enum LinearWeight<T: DType> {
+    Dense(FrozenWeight<T>),
+    Fp8Block(Fp8BlockWeight),
+}
+
+impl<T: DType> Clone for LinearWeight<T> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Dense(w) => Self::Dense(w.clone()),
+            Self::Fp8Block(w) => Self::Fp8Block(w.clone()),
+        }
+    }
+}
+
+impl<T: DType> LinearWeight<T> {
+    pub fn shape(&self) -> &[i32] {
+        match self {
+            Self::Dense(w) => w.shape(),
+            Self::Fp8Block(w) => w.shape(),
+        }
+    }
+
+    pub fn is_fp8(&self) -> bool {
+        matches!(self, Self::Fp8Block(_))
+    }
+
+    pub fn dense(&self) -> Option<&FrozenWeight<T>> {
+        match self {
+            Self::Dense(w) => Some(w),
+            Self::Fp8Block(_) => None,
+        }
+    }
+}
 impl<T: DType> Clone for FrozenWeight<T> {
     fn clone(&self) -> Self {
         Self {

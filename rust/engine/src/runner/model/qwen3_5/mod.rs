@@ -3,6 +3,7 @@ mod config;
 mod constants;
 mod direct_state;
 mod engine;
+mod fp8;
 mod graph;
 mod kernels;
 mod parallel;
@@ -21,9 +22,13 @@ mod workspace;
 
 pub use config::{
     Qwen3_5Config, Qwen3_5Dtype, Qwen3_5HiddenAct, Qwen3_5LayerType, Qwen3_5ModelType,
-    Qwen3_5RopeType, Qwen3_5TextConfig,
+    Qwen3_5QuantizationConfig, Qwen3_5RopeType, Qwen3_5TextConfig,
 };
 pub use engine::Qwen3_5Engine;
+pub use fp8::{
+    decode_e4m3fn_f32, encode_e4m3fn_f32, inspect_mtp_contract, Qwen3_5MtpContract, FP8_ACT_EPS,
+    FP8_BLOCK_SIZE, FP8_E4M3_MAX,
+};
 pub use graph::CudaGraphMetrics as Qwen3_5CudaGraphMetrics;
 pub use parallel::{Qwen3_5ParallelConfig, Qwen3_5ParallelContext, Qwen3_5ParallelEngine};
 pub use parallel_pool::{Qwen3_5ParallelSessionState, Qwen3_5ParallelStatePool};

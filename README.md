@@ -46,7 +46,7 @@ GPUs. Multi-GPU and PD experiments require the corresponding GPU allocation.
 | 10 | [Qwen3.5-35B-A3B BF16 text engine](rust/engine/examples/qwen3_5.md), target-specific state/operators, and single-GPU Runner | ✅ Done; random sampling is an optional TODO |
 | 11 | Execution domains, model parallelism and replica routing | ✅ Done; TP/attention-TP/EP integrated with Runner + rank-local pools; physical 2-GPU NCCL (including 35B BF16), bandwidth, and TP=2 vs 2-replica controls validated |
 | 12 | Prefill/decode disaggregation and whole-state handoff | ✅ Done; direct shard copy plan, pre-registered `HostStagingPool`, GPUDirect-ready `TransferBackend` + Mooncake TCP, Runner P/D roles, TCP control plane, failure tests, and physical 2-GPU PD validated |
-| 13 | Official Qwen3.5-35B-A3B-FP8 execution | ⬜ Planned; block scales, dynamic activation quantization, memory/quality/performance validation |
+| 13 | [Official Qwen3.5-35B-A3B-FP8 execution](rust/docs/w13.md) | ✅ Done; 33.26 GiB single-GPU / 18.50 GiB/GPU TP=2 EP=2, `1x128` dynamic act quant, MTP contract, CUDA Graph, PyTorch 2.8 FP8 (`cos=0.9990`) & W10 BF16 parity validated |
 | 14 | Speculative decoding | ⬜ Planned; one draft/verify path with state rollback |
 | 15 | Hierarchical KV/model-state caching | ⬜ Planned; bounded GPU/CPU residency, eviction and reload |
 | 16 | End-to-end load validation and integrated acceptance | ⬜ Planned; sustained arrivals, resource cleanup, routing/SLO evaluation, small ablations and one reproducible report |
@@ -70,15 +70,16 @@ against this baseline; INT4/AWQ/GGUF support is optional. FP8 alone does not mak
 
 ## Current baseline and next experiment
 
-- W11 and W12 are complete on physical 2 × RTX 4090 (48 GiB each): Qwen3.5
-  TP/attention-TP/EP runs through Runner batching, sessions and streaming with
-  rank-local pooled state (including real 35B BF16 via physical 2-GPU NCCL, peak
-  ~34.0 GiB/GPU), and multi-process PD disaggregation runs over lightweight JSON
-  TCP control + Mooncake TE TCP data plane with pre-registered `HostStagingPool`
-  slabs and a GPUDirect-ready `TransferBackend` boundary (`MemoryKind::Device`,
-  `RegistrationId`). Next milestone: **W13 — Official `Qwen3.5-35B-A3B-FP8`**
-  block-scaled execution, dynamic activation quantization, and BF16 comparison.
-  See [w11.md](rust/docs/w11.md), [parallel validation record](rust/engine/README.md#qwen35-tensor-and-expert-parallel-correctness-baseline),
+- W13 is complete on physical RTX 4090 (48 GiB): official `Qwen3.5-35B-A3B-FP8`
+  (rev `9d1823d2dee688a6b25e77009dc727688c44936e`) loads raw `F8_E4M3` bytes +
+  `128x128` FP32 `weight_scale_inv` without BF16 widening (`33.26 GiB` resident
+  weights, `34.10 GiB` peak VRAM on 1 GPU; `18.50 GiB/GPU` under physical 2-GPU
+  TP=2/EP=2 NCCL), validates the 1,560-tensor MTP loading contract for W14, and
+  matches independent PyTorch 2.8 native `torch.float8_e4m3fn` (`cos = 0.9990`
+  on 35B; `max_abs = 0.000000` on `tiny_fp8`) and W10 BF16 (`cos = 0.9974`,
+  token-for-token identical 16-token generation). Next milestone: **W14 —
+  Speculative decoding** (draft/verify with hybrid recurrent state rollback).
+  See [w13.md](rust/docs/w13.md), [w11.md](rust/docs/w11.md), [parallel validation record](rust/engine/README.md#qwen35-tensor-and-expert-parallel-correctness-baseline),
   and [Runner PD lifecycle](rust/engine/README.md#runner-pd-lifecycle).
 - Unified `CausalModel::next_tokens`; Runner owns greedy generation, EOS/budgets,
   sessions and streamed text. Qwen executes ragged suffixes in one packed GPU forward.

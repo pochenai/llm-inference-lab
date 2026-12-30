@@ -308,7 +308,7 @@ GPUs. Multi-GPU and PD experiments require the corresponding GPU allocation.
 | W10 | Qwen3.5-35B-A3B BF16 text engine and single-GPU Runner | Done; random sampling is an optional TODO outside acceptance |
 | W11 | Execution domains, model parallelism and replica routing | Done; TP/attention-TP/EP Runner integration, physical 2-GPU NCCL (including 35B BF16), 4-size NCCL bandwidth, and TP=2 vs 2-replica controls validated |
 | W12 | PD disaggregation and whole-state handoff | Done; direct shard copy plan, pre-registered `HostStagingPool`, GPUDirect-ready `TransferBackend` + Mooncake TCP, Runner P/D roles, failure/disconnect tests, and physical 2-GPU 1P1D vs colocated controls validated |
-| W13 | Official Qwen3.5-35B-A3B-FP8 execution | Planned; block scales, dynamic activation quantization and memory/quality/performance against BF16 |
+| W13 | Official Qwen3.5-35B-A3B-FP8 execution | Done; block-scaled `u8` FP8 storage (33.26 GiB single-GPU / 18.50 GiB/GPU TP=2 EP=2), dynamic `1x128` act quant, MTP contract, CUDA Graph, PyTorch 2.8 FP8 (`cos=0.9990`) & W10 BF16 parity validated |
 | W14 | Speculative decoding | Planned; one draft/verify path, state rollback and measured net benefit |
 | W15 | Hierarchical KV/model-state caching | Planned; bounded GPU/CPU tiers, eviction/reload and recompute comparison |
 | W16 | End-to-end load validation and integrated acceptance | Planned; mixed arrivals, resource cleanup, routing/SLO evaluation, small ablations and one reproducible report |
@@ -1119,33 +1119,46 @@ additional projects. PD transfer and persistent caching are separate mechanisms.
 
 #### W13: official Qwen3.5-35B-A3B-FP8 execution
 
-Status: Planned. Implement the official FP8 checkpoint against W10's BF16 baseline.
-The required path is FP8, not AWQ/INT4 or a GGUF loader. Pin the checkpoint revision,
-quantization config and matching runtime reference before implementing kernels.
-
-The official [checkpoint](https://huggingface.co/Qwen/Qwen3.5-35B-A3B-FP8) and
-[configuration](https://huggingface.co/Qwen/Qwen3.5-35B-A3B-FP8/blob/main/config.json)
-declare FP8 quantization, dynamic activation quantization, 128 x 128 weight blocks,
-and explicit modules excluded from conversion. Follow the artifact's scale layout,
-FP8 encoding and exclusion rules rather than casting every tensor to FP8.
+Status: Done (2026-12-30; details in [rust/docs/w13.md](rust/docs/w13.md)). Pinned
+official [checkpoint](https://huggingface.co/Qwen/Qwen3.5-35B-A3B-FP8) revision
+`9d1823d2dee688a6b25e77009dc727688c44936e` (`quant_method="fp8"`, dynamic `1x128`
+activations, `128x128` weight blocks, 287 excluded modules, per-expert 2D MoE,
+and 1,560 `mtp.*` tensors), validated against W10 BF16 and independent PyTorch
+`2.8.0+cu128` native `torch.float8_e4m3fn` (`rust/engine/examples/qwen3_5_reference.py`).
 
 **Acceptance**
 
-- [ ] Load serialized FP8 weights and their block scales without expanding and
-  retaining the whole model as BF16. Validate scale indexing, tails, conversion
-  and dynamic activation quantization against independent small-tensor references.
-- [ ] Execute dense/expert projections with scale-aware cuTile kernels and suitable
-  accumulation precision. Account for temporary conversions and scratch; smaller
-  checkpoint files alone do not prove lower peak memory or faster inference.
-- [ ] Preserve the declared higher-precision modules and recurrent-state precision.
-  Check MTP tensor presence, dtype and scales against the source artifact; establish
-  its loading contract for W14 without requiring speculation in this unit.
-- [ ] Compare layer outputs/logits and held-out quality against W10 BF16, and compare
-  the FP8 path against a pinned independent FP8 runtime. Report numerical tolerances.
-- [ ] Measure resident weights, state, workspace and Graph peaks plus prefill/decode
-  latency at declared lengths/batches. Reuse prefix sharing, overlap and Graph
-  correctness/lifetime checks. FP8 weights alone exceed a 24 GiB GPU budget; use
-  sufficient-memory hardware or the W11 sharding layout.
+- [x] Load serialized FP8 weights and their block scales without expanding and
+  retaining the whole model as BF16 (`FrozenWeight<u8>` + FP32 `weight_scale_inv`,
+  cached safetensors shard metadata cutting 35B load from `310 s` to `27.9 s`).
+  Exhaustive 256-entry GPU E4M3FN decode, 512-sample IEEE RNE encode, scale
+  indexing, non-128 tails, and `1x128` dynamic activation quantization validated
+  against independent CPU/FP64 and PyTorch 2.8 references (`tiny_fp8` 4-layer
+  logits `max_abs = 0.000000`).
+- [x] Execute dense/expert projections with scale-aware `Feature::Baseline`
+  (`sm_80+`/`sm_89`) cuTile kernels (`linear_fp8_block`, `expert_mma_fp8_block[_partition]`)
+  with FP32 block-scaled accumulation, shared `QuantizedInput<T>` reuse across
+  sibling projections, and full `WorkspacePool` (`WorkspaceMetrics`) accounting
+  (`11.06 MiB` at `t=32`, `73.19 MiB` at `t=256`, 0 warm allocations).
+- [x] Preserve declared unquantized modules (`modules_to_not_convert`) and FP32
+  GDN recurrent state; validate the official 1,560-tensor MTP contract
+  (`inspect_mtp_contract`: 1 layer, 775 FP8 + 3 unquantized projections, 775
+  scales, per-expert 2D layout) for W14 without running speculation in W13.
+- [x] Compare real 35B logits and held-out quality against W10 BF16 and
+  independent PyTorch 2.8 FP8: Rust 35B FP8 vs PyTorch 2.8 FP8 `cos = 0.998977`
+  (`rel_rms = 0.0465`, `mean_abs = 0.0916`, top-1 `32`, exact top-5 set);
+  Rust 35B FP8 vs W10 BF16 `cos = 0.997402` (`rel_rms = 0.0772`), token-for-token
+  identical 16-token greedy generation plus exact held-out math (`391`) and Rust
+  code (`fn add(a: i32, b: i32) -> i32 { a + b }`).
+- [x] Measure resident weights, state, workspace, Graph peaks, and latency on
+  RTX 4090 (48 GiB): single-GPU 35B FP8 fits in `33.26 GiB` weights / `63.91 MiB`
+  state (`cap=128`) / `34.10 GiB` peak VRAM (`t=32` prefill `301.0 ms`, Graph
+  decode `26.15 ms/tok` = `38.24 tok/s`, eager `27.71 ms/tok`, `t=256` prefill
+  `2270.6 ms` / decode `27.05 ms/tok`, `kv_released = true`, 0 warm allocs/recaptures);
+  physical 2-GPU TP=2/EP=2 NCCL uses `18.50 GiB/GPU` (`497.59 ms/req` vs W10
+  2-GPU BF16 `~34.0 GiB/GPU`, `220.36 ms/req`, reflecting `sm_89` BF16-MMA decode
+  emulation without `sm_90+` native FP8 MMA). Prefix-cache rejection, multi-turn
+  continuation, and snapshot round-trip verified.
 
 INT4/AWQ, GGUF, KV quantization, custom calibration algorithms and additional FP8
 formats are optional follow-ups, not required backends. References: the official

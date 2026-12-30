@@ -66,6 +66,7 @@ use super::{
     collective::Collective,
     config::{Qwen3_5Config, Qwen3_5LayerType},
     constants::*,
+    fp8::{self, FP8_BLOCK_SIZE},
     graph::{
         ComputeOutput, CudaGraphMetrics, DecodeGraph, DecodeGraphs, Execution, GraphCacheStorage,
         GraphData, SharedMoeGraph, SharedMoeLayerGraph,
@@ -73,7 +74,7 @@ use super::{
     kernels,
     parallel::{Partition, Replicas},
     state::{retained_pointer, AttentionView, Qwen3_5Context, Qwen3_5ExecutionView},
-    weights::FrozenWeight,
+    weights::{Fp8BlockWeight, FrozenWeight, LinearWeight},
     workspace::{Scratch, ScratchTensor, WorkspaceMetrics, WorkspacePool},
     Qwen3_5StatePool,
 };
@@ -90,20 +91,20 @@ type Weight<T> = FrozenWeight<T>;
 type Norm = Weight<f32>;
 
 struct Delta<T: DType> {
-    qkv: Weight<T>,
-    z: Weight<T>,
-    ab: Weight<T>,
-    out: Weight<T>,
+    qkv: LinearWeight<T>,
+    z: LinearWeight<T>,
+    ab: LinearWeight<T>,
+    out: LinearWeight<T>,
     conv: Weight<T>,
     a_log: Norm,
     dt: Norm,
     norm: Norm,
 }
 struct Attention<T: DType> {
-    q: Weight<T>,
-    k: Weight<T>,
-    v: Weight<T>,
-    out: Weight<T>,
+    q: LinearWeight<T>,
+    k: LinearWeight<T>,
+    v: LinearWeight<T>,
+    out: LinearWeight<T>,
     q_norm: Norm,
     k_norm: Norm,
 }
@@ -115,13 +116,13 @@ struct Layer<T: DType> {
     input_norm: Norm,
     post_norm: Norm,
     mixer: Mixer<T>,
-    router: Weight<T>,
-    gate_up: Weight<T>,
-    down: Weight<T>,
-    shared_gate: Weight<T>,
-    shared_up: Weight<T>,
-    shared_down: Weight<T>,
-    shared_router: Weight<T>,
+    router: LinearWeight<T>,
+    gate_up: LinearWeight<T>,
+    down: LinearWeight<T>,
+    shared_gate: LinearWeight<T>,
+    shared_up: LinearWeight<T>,
+    shared_down: LinearWeight<T>,
+    shared_router: LinearWeight<T>,
 }
 struct SharedMoeBuffers<T: DType> {
     input: Tensor<T>,
@@ -143,7 +144,7 @@ pub struct Qwen3_5Engine<T: DType = bf16> {
     layers: Vec<Layer<T>>,
     layer_ranges: Vec<CString>,
     norm: Norm,
-    lm_head: Weight<T>,
+    lm_head: LinearWeight<T>,
     frequencies: Norm,
     eos: Vec<u32>,
     pub(super) policy: Arc<dyn SchedulingPolicy>,
@@ -222,6 +223,326 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
             cache.insert(key, weight.clone());
             Ok(weight)
         }
+        async fn linear_weight<W: WeightElement>(
+            loader: &WeightLoader,
+            name: &str,
+            shape: [usize; 2],
+            policy: &Arc<dyn SchedulingPolicy>,
+            bytes: &mut usize,
+            partition: Partition,
+            config: &Qwen3_5Config,
+            replicas: &mut Replicas<W>,
+        ) -> Result<LinearWeight<W>> {
+            let expect_fp8 = config
+                .quantization_config
+                .as_ref()
+                .is_some_and(|q| !q.is_excluded(name));
+            let scale_name = format!("{name}_scale_inv");
+            let key = partition.weight_key(name);
+            if expect_fp8 {
+                if let Some(cached) = replicas.fp8_weights.get(&key) {
+                    return Ok(LinearWeight::Fp8Block(cached.clone()));
+                }
+                ensure!(
+                    loader.contains(&scale_name),
+                    "{name}: quantized FP8 weight is missing {scale_name:?}"
+                );
+                let host_w =
+                    partition.host(name, loader.load_host_fp8(name)?, &config.text_config)?;
+                ensure!(
+                    host_w.shape == shape,
+                    "{name}: expected {shape:?}, got {:?}",
+                    host_w.shape
+                );
+                let host_s = partition.host_fp8_scale(
+                    name,
+                    loader.load_host::<f32>(&scale_name)?,
+                    &config.text_config,
+                    FP8_BLOCK_SIZE,
+                    FP8_BLOCK_SIZE,
+                )?;
+                let expected_scale = [
+                    shape[0].div_ceil(FP8_BLOCK_SIZE),
+                    shape[1].div_ceil(FP8_BLOCK_SIZE),
+                ];
+                ensure!(
+                    host_s.shape == expected_scale,
+                    "{scale_name}: expected {expected_scale:?}, got {:?}",
+                    host_s.shape
+                );
+                *bytes +=
+                    host_w.data.len() * size_of::<u8>() + host_s.data.len() * size_of::<f32>();
+                let fp8 = Fp8BlockWeight {
+                    weight: FrozenWeight::from_host(host_w.data, &shape, policy).await?,
+                    scale_inv: FrozenWeight::from_host(host_s.data, &expected_scale, policy)
+                        .await?,
+                };
+                replicas.fp8_weights.insert(key, fp8.clone());
+                Ok(LinearWeight::Fp8Block(fp8))
+            } else {
+                ensure!(
+                    !loader.contains(&scale_name),
+                    "{name}: unquantized/excluded tensor unexpectedly has {scale_name:?}"
+                );
+                let dense = weight(
+                    loader,
+                    name,
+                    &shape,
+                    policy,
+                    bytes,
+                    partition,
+                    &config.text_config,
+                    &mut replicas.weights,
+                )
+                .await?;
+                Ok(LinearWeight::Dense(dense))
+            }
+        }
+        async fn load_experts<W: WeightElement>(
+            loader: &WeightLoader,
+            prefix: &str,
+            local_experts: usize,
+            i: usize,
+            h: usize,
+            policy: &Arc<dyn SchedulingPolicy>,
+            bytes: &mut usize,
+            partition: Partition,
+            config: &Qwen3_5Config,
+            replicas: &mut Replicas<W>,
+        ) -> Result<(LinearWeight<W>, LinearWeight<W>)> {
+            let fused_gu = format!("{prefix}.mlp.experts.gate_up_proj");
+            let fused_dn = format!("{prefix}.mlp.experts.down_proj");
+            let gu_key = partition.weight_key(&fused_gu);
+            let dn_key = partition.weight_key(&fused_dn);
+            let gu_shape = [local_experts * 2 * i, h];
+            let dn_shape = [local_experts * h, i];
+
+            if loader.contains(&fused_gu) {
+                let (gu_dtype, _) = loader.tensor_metadata(&fused_gu)?;
+                if gu_dtype == safetensors::Dtype::F8_E4M3 {
+                    ensure!(
+                        config.is_fp8(),
+                        "{fused_gu}: F8_E4M3 expert weight without quantization_config"
+                    );
+                    if let (Some(gu_c), Some(dn_c)) = (
+                        replicas.fp8_weights.get(&gu_key),
+                        replicas.fp8_weights.get(&dn_key),
+                    ) {
+                        return Ok((
+                            LinearWeight::Fp8Block(gu_c.clone()),
+                            LinearWeight::Fp8Block(dn_c.clone()),
+                        ));
+                    }
+                    let gu_scale_name = format!("{fused_gu}_scale_inv");
+                    let dn_scale_name = format!("{fused_dn}_scale_inv");
+                    let gu_w = partition.host(
+                        &fused_gu,
+                        loader.load_host_fp8(&fused_gu)?,
+                        &config.text_config,
+                    )?;
+                    let dn_w = partition.host(
+                        &fused_dn,
+                        loader.load_host_fp8(&fused_dn)?,
+                        &config.text_config,
+                    )?;
+                    ensure!(
+                        gu_w.shape == [local_experts, 2 * i, h]
+                            && dn_w.shape == [local_experts, h, i],
+                        "{fused_gu}/{fused_dn}: unexpected FP8 fused expert shapes {:?}, {:?}",
+                        gu_w.shape,
+                        dn_w.shape
+                    );
+                    let gu_s = partition.host_fp8_scale(
+                        &fused_gu,
+                        loader.load_host::<f32>(&gu_scale_name)?,
+                        &config.text_config,
+                        FP8_BLOCK_SIZE,
+                        FP8_BLOCK_SIZE,
+                    )?;
+                    let dn_s = partition.host_fp8_scale(
+                        &fused_dn,
+                        loader.load_host::<f32>(&dn_scale_name)?,
+                        &config.text_config,
+                        FP8_BLOCK_SIZE,
+                        FP8_BLOCK_SIZE,
+                    )?;
+                    let gu_s_shape = [
+                        local_experts * (2 * i).div_ceil(FP8_BLOCK_SIZE),
+                        h.div_ceil(FP8_BLOCK_SIZE),
+                    ];
+                    let dn_s_shape = [
+                        local_experts * h.div_ceil(FP8_BLOCK_SIZE),
+                        i.div_ceil(FP8_BLOCK_SIZE),
+                    ];
+                    ensure!(
+                        gu_s.shape
+                            == [
+                                local_experts,
+                                (2 * i).div_ceil(FP8_BLOCK_SIZE),
+                                h.div_ceil(FP8_BLOCK_SIZE)
+                            ]
+                            && dn_s.shape
+                                == [
+                                    local_experts,
+                                    h.div_ceil(FP8_BLOCK_SIZE),
+                                    i.div_ceil(FP8_BLOCK_SIZE)
+                                ],
+                        "unexpected fused FP8 expert scale shapes: {:?}, {:?}",
+                        gu_s.shape,
+                        dn_s.shape
+                    );
+                    *bytes += gu_w.data.len()
+                        + dn_w.data.len()
+                        + (gu_s.data.len() + dn_s.data.len()) * size_of::<f32>();
+                    let gu_fp8 = Fp8BlockWeight {
+                        weight: FrozenWeight::from_host(gu_w.data, &gu_shape, policy).await?,
+                        scale_inv: FrozenWeight::from_host(gu_s.data, &gu_s_shape, policy).await?,
+                    };
+                    let dn_fp8 = Fp8BlockWeight {
+                        weight: FrozenWeight::from_host(dn_w.data, &dn_shape, policy).await?,
+                        scale_inv: FrozenWeight::from_host(dn_s.data, &dn_s_shape, policy).await?,
+                    };
+                    replicas.fp8_weights.insert(gu_key, gu_fp8.clone());
+                    replicas.fp8_weights.insert(dn_key, dn_fp8.clone());
+                    return Ok((
+                        LinearWeight::Fp8Block(gu_fp8),
+                        LinearWeight::Fp8Block(dn_fp8),
+                    ));
+                }
+                let gu = weight(
+                    loader,
+                    &fused_gu,
+                    &[local_experts, 2 * i, h],
+                    policy,
+                    bytes,
+                    partition,
+                    &config.text_config,
+                    &mut replicas.weights,
+                )
+                .await?
+                .reshape(&gu_shape)?;
+                let dn = weight(
+                    loader,
+                    &fused_dn,
+                    &[local_experts, h, i],
+                    policy,
+                    bytes,
+                    partition,
+                    &config.text_config,
+                    &mut replicas.weights,
+                )
+                .await?
+                .reshape(&dn_shape)?;
+                return Ok((LinearWeight::Dense(gu), LinearWeight::Dense(dn)));
+            }
+
+            // Per-expert 2D checkpoint layout (official Qwen3.5-35B-A3B-FP8).
+            let probe = format!("{prefix}.mlp.experts.0.gate_proj.weight");
+            ensure!(
+                loader.contains(&probe),
+                "missing both fused {fused_gu:?} and per-expert {probe:?}"
+            );
+            let expect_fp8 = config
+                .quantization_config
+                .as_ref()
+                .is_some_and(|q| !q.is_excluded(&probe));
+            let first_expert = partition.expert_rank() * local_experts;
+            if expect_fp8 {
+                if let (Some(gu_c), Some(dn_c)) = (
+                    replicas.fp8_weights.get(&gu_key),
+                    replicas.fp8_weights.get(&dn_key),
+                ) {
+                    return Ok((
+                        LinearWeight::Fp8Block(gu_c.clone()),
+                        LinearWeight::Fp8Block(dn_c.clone()),
+                    ));
+                }
+                ensure!(
+                    i % FP8_BLOCK_SIZE == 0 && h % FP8_BLOCK_SIZE == 0,
+                    "per-expert FP8 stacking requires moe_intermediate_size ({i}) and hidden_size ({h}) divisible by {FP8_BLOCK_SIZE}"
+                );
+                let ib = i / FP8_BLOCK_SIZE;
+                let hb = h / FP8_BLOCK_SIZE;
+                let mut gu_w = Vec::with_capacity(local_experts * 2 * i * h);
+                let mut gu_s = Vec::with_capacity(local_experts * 2 * ib * hb);
+                let mut dn_w = Vec::with_capacity(local_experts * h * i);
+                let mut dn_s = Vec::with_capacity(local_experts * hb * ib);
+                for e in first_expert..first_expert + local_experts {
+                    let g_name = format!("{prefix}.mlp.experts.{e}.gate_proj.weight");
+                    let u_name = format!("{prefix}.mlp.experts.{e}.up_proj.weight");
+                    let d_name = format!("{prefix}.mlp.experts.{e}.down_proj.weight");
+                    let gw = loader.load_host_fp8(&g_name)?;
+                    let gs = loader.load_host::<f32>(&format!("{g_name}_scale_inv"))?;
+                    let uw = loader.load_host_fp8(&u_name)?;
+                    let us = loader.load_host::<f32>(&format!("{u_name}_scale_inv"))?;
+                    let dw = loader.load_host_fp8(&d_name)?;
+                    let ds = loader.load_host::<f32>(&format!("{d_name}_scale_inv"))?;
+                    ensure!(
+                        gw.shape == [i, h] && uw.shape == [i, h] && dw.shape == [h, i],
+                        "unexpected per-expert FP8 weight shapes at expert {e}"
+                    );
+                    ensure!(
+                        gs.shape == [ib, hb] && us.shape == [ib, hb] && ds.shape == [hb, ib],
+                        "unexpected per-expert FP8 scale shapes at expert {e}"
+                    );
+                    gu_w.extend_from_slice(&gw.data);
+                    gu_w.extend_from_slice(&uw.data);
+                    gu_s.extend_from_slice(&gs.data);
+                    gu_s.extend_from_slice(&us.data);
+                    dn_w.extend_from_slice(&dw.data);
+                    dn_s.extend_from_slice(&ds.data);
+                }
+                let gu_s_shape = [local_experts * 2 * ib, hb];
+                let dn_s_shape = [local_experts * hb, ib];
+                *bytes += gu_w.len() + dn_w.len() + (gu_s.len() + dn_s.len()) * size_of::<f32>();
+                let gu_fp8 = Fp8BlockWeight {
+                    weight: FrozenWeight::from_host(gu_w, &gu_shape, policy).await?,
+                    scale_inv: FrozenWeight::from_host(gu_s, &gu_s_shape, policy).await?,
+                };
+                let dn_fp8 = Fp8BlockWeight {
+                    weight: FrozenWeight::from_host(dn_w, &dn_shape, policy).await?,
+                    scale_inv: FrozenWeight::from_host(dn_s, &dn_s_shape, policy).await?,
+                };
+                replicas.fp8_weights.insert(gu_key, gu_fp8.clone());
+                replicas.fp8_weights.insert(dn_key, dn_fp8.clone());
+                Ok((
+                    LinearWeight::Fp8Block(gu_fp8),
+                    LinearWeight::Fp8Block(dn_fp8),
+                ))
+            } else {
+                if let (Some(gu_c), Some(dn_c)) =
+                    (replicas.weights.get(&gu_key), replicas.weights.get(&dn_key))
+                {
+                    return Ok((
+                        LinearWeight::Dense(gu_c.clone().reshape(&gu_shape)?),
+                        LinearWeight::Dense(dn_c.clone().reshape(&dn_shape)?),
+                    ));
+                }
+                let mut gu_w = Vec::with_capacity(local_experts * 2 * i * h);
+                let mut dn_w = Vec::with_capacity(local_experts * h * i);
+                for e in first_expert..first_expert + local_experts {
+                    let gw = loader
+                        .load_host::<W>(&format!("{prefix}.mlp.experts.{e}.gate_proj.weight"))?;
+                    let uw = loader
+                        .load_host::<W>(&format!("{prefix}.mlp.experts.{e}.up_proj.weight"))?;
+                    let dw = loader
+                        .load_host::<W>(&format!("{prefix}.mlp.experts.{e}.down_proj.weight"))?;
+                    ensure!(
+                        gw.shape == [i, h] && uw.shape == [i, h] && dw.shape == [h, i],
+                        "unexpected per-expert dense weight shapes at expert {e}"
+                    );
+                    gu_w.extend_from_slice(&gw.data);
+                    gu_w.extend_from_slice(&uw.data);
+                    dn_w.extend_from_slice(&dw.data);
+                }
+                *bytes += (gu_w.len() + dn_w.len()) * size_of::<W>();
+                let gu_dev = FrozenWeight::from_host(gu_w, &gu_shape, policy).await?;
+                let dn_dev = FrozenWeight::from_host(dn_w, &dn_shape, policy).await?;
+                replicas.weights.insert(gu_key, gu_dev.clone());
+                replicas.weights.insert(dn_key, dn_dev.clone());
+                Ok((LinearWeight::Dense(gu_dev), LinearWeight::Dense(dn_dev)))
+            }
+        }
         macro_rules! load {
             ($name:expr, $shape:expr) => {
                 weight(
@@ -233,6 +554,21 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                     partition,
                     &config.text_config,
                     &mut replicas.weights,
+                )
+                .await?
+            };
+        }
+        macro_rules! load_linear {
+            ($name:expr, $shape:expr) => {
+                linear_weight(
+                    &loader,
+                    &$name,
+                    $shape,
+                    policy,
+                    &mut weight_bytes,
+                    partition,
+                    &config,
+                    replicas,
                 )
                 .await?
             };
@@ -263,7 +599,7 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
             "model.language_model.embed_tokens.weight",
             [c.vocab_size, h]
         );
-        let lm_head = load!("lm_head.weight", [c.vocab_size, h]);
+        let lm_head = load_linear!("lm_head.weight", [c.vocab_size, h]);
         let norm = norm!("model.language_model.norm.weight", [h]);
         let mut layers = Vec::with_capacity(c.num_hidden_layers);
         for (index, kind) in c.layer_types.iter().enumerate() {
@@ -314,15 +650,19 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                     );
                     a.data.extend_from_slice(&b.data);
                     weight_bytes += a.data.len() * size_of::<T>();
-                    let ab = Weight::from_host(a.data, &[2 * vh, h], policy).await?;
+                    let ab =
+                        LinearWeight::Dense(Weight::from_host(a.data, &[2 * vh, h], policy).await?);
                     Mixer::Delta(Delta {
-                        qkv: load!(format!("{p}.linear_attn.in_proj_qkv.weight"), [channels, h]),
-                        z: load!(
+                        qkv: load_linear!(
+                            format!("{p}.linear_attn.in_proj_qkv.weight"),
+                            [channels, h]
+                        ),
+                        z: load_linear!(
                             format!("{p}.linear_attn.in_proj_z.weight"),
                             [vh * GDN_VALUE_HEAD_DIM, h]
                         ),
                         ab,
-                        out: load!(
+                        out: load_linear!(
                             format!("{p}.linear_attn.out_proj.weight"),
                             [h, vh * GDN_VALUE_HEAD_DIM]
                         ),
@@ -333,19 +673,19 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                     })
                 }
                 Qwen3_5LayerType::FullAttention => Mixer::Attention(Attention {
-                    q: load!(
+                    q: load_linear!(
                         format!("{p}.self_attn.q_proj.weight"),
                         [c.num_attention_heads * GATED_QUERY_HEAD_DIM, h]
                     ),
-                    k: load!(
+                    k: load_linear!(
                         format!("{p}.self_attn.k_proj.weight"),
                         [c.num_key_value_heads * ATTENTION_HEAD_DIM, h]
                     ),
-                    v: load!(
+                    v: load_linear!(
                         format!("{p}.self_attn.v_proj.weight"),
                         [c.num_key_value_heads * ATTENTION_HEAD_DIM, h]
                     ),
-                    out: load!(
+                    out: load_linear!(
                         format!("{p}.self_attn.o_proj.weight"),
                         [h, c.num_attention_heads * ATTENTION_HEAD_DIM]
                     ),
@@ -353,23 +693,36 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                     k_norm: norm!(format!("{p}.self_attn.k_norm.weight"), [ATTENTION_HEAD_DIM]),
                 }),
             };
-            let gu: Weight<T> = load!(
-                format!("{p}.mlp.experts.gate_up_proj"),
-                [local_experts, 2 * i, h]
-            );
-            let down: Weight<T> =
-                load!(format!("{p}.mlp.experts.down_proj"), [local_experts, h, i]);
+            let (gate_up, down) = load_experts(
+                &loader,
+                &p,
+                local_experts,
+                i,
+                h,
+                policy,
+                &mut weight_bytes,
+                partition,
+                &config,
+                replicas,
+            )
+            .await?;
             layers.push(Layer {
                 input_norm: norm!(format!("{p}.input_layernorm.weight"), [h]),
                 post_norm: norm!(format!("{p}.post_attention_layernorm.weight"), [h]),
                 mixer,
-                router: load!(format!("{p}.mlp.gate.weight"), [c.num_experts, h]),
-                gate_up: gu.reshape(&[local_experts * 2 * i, h])?,
-                down: down.reshape(&[local_experts * h, i])?,
-                shared_gate: load!(format!("{p}.mlp.shared_expert.gate_proj.weight"), [sh, h]),
-                shared_up: load!(format!("{p}.mlp.shared_expert.up_proj.weight"), [sh, h]),
-                shared_down: load!(format!("{p}.mlp.shared_expert.down_proj.weight"), [h, sh]),
-                shared_router: load!(format!("{p}.mlp.shared_expert_gate.weight"), [1, h]),
+                router: load_linear!(format!("{p}.mlp.gate.weight"), [c.num_experts, h]),
+                gate_up,
+                down,
+                shared_gate: load_linear!(
+                    format!("{p}.mlp.shared_expert.gate_proj.weight"),
+                    [sh, h]
+                ),
+                shared_up: load_linear!(format!("{p}.mlp.shared_expert.up_proj.weight"), [sh, h]),
+                shared_down: load_linear!(
+                    format!("{p}.mlp.shared_expert.down_proj.weight"),
+                    [h, sh]
+                ),
+                shared_router: load_linear!(format!("{p}.mlp.shared_expert_gate.weight"), [1, h]),
             });
         }
         let freq: Vec<f32> = (0..ROTARY_DIM)
@@ -527,7 +880,13 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
     }
 
     fn capture_shared_moe_graph(&self) -> Result<Option<Arc<SharedMoeGraph<T>>>> {
-        if T::DTYPE != bf16::DTYPE || self.layers.is_empty() {
+        if T::DTYPE != bf16::DTYPE
+            || self.layers.is_empty()
+            || self.layers[0].shared_gate.is_fp8()
+            || self.layers[0].shared_up.is_fp8()
+            || self.layers[0].shared_down.is_fp8()
+            || self.layers[0].shared_router.is_fp8()
+        {
             return Ok(None);
         }
         let context = self.embedding.context().clone();
@@ -782,7 +1141,8 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
         &self,
         scratch: &mut Scratch<T>,
         input: &Tensor<T>,
-        weight: Weight<T>,
+        prequant: Option<&QuantizedInput<T>>,
+        weight: LinearWeight<T>,
         global_width: usize,
         exec: &ExecutionContext,
     ) -> Result<ScratchTensor<T, T>> {
@@ -790,19 +1150,26 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
             &[input.shape()[0] as usize, weight.shape()[0] as usize],
             exec,
         )?;
-        let bias = scratch.activation(&[1], exec)?;
-        // Select the original operator's reduction tree even when a TP slice
-        // happens to have the same width as the vectorized MoE router.
-        if T::DTYPE == bf16::DTYPE && matches!(global_width, 1 | 256) {
-            kernels::linear_vector((&mut out).partition([1, 4]), input, weight)
-                .generics(vec![
-                    T::DTYPE.to_string(),
-                    T::DTYPE.to_string(),
-                    input.shape()[1].to_string(),
-                ])
-                .execute(exec)?;
-        } else {
-            project_mma(&mut out, input, weight, &bias, exec)?;
+        match weight {
+            LinearWeight::Fp8Block(fp8_w) => {
+                project_fp8_block(scratch, &mut out, input, prequant, fp8_w, exec)?;
+            }
+            LinearWeight::Dense(dense_w) => {
+                let bias = scratch.activation(&[1], exec)?;
+                // Select the original operator's reduction tree even when a TP slice
+                // happens to have the same width as the vectorized MoE router.
+                if T::DTYPE == bf16::DTYPE && matches!(global_width, 1 | 256) {
+                    kernels::linear_vector((&mut out).partition([1, 4]), input, dense_w)
+                        .generics(vec![
+                            T::DTYPE.to_string(),
+                            T::DTYPE.to_string(),
+                            input.shape()[1].to_string(),
+                        ])
+                        .execute(exec)?;
+                } else {
+                    project_mma(&mut out, input, dense_w, &bias, exec)?;
+                }
+            }
         }
         Ok(out)
     }
@@ -811,7 +1178,7 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
         &self,
         scratch: &mut Scratch<T>,
         input: &Tensor<T>,
-        weight: Weight<T>,
+        weight: LinearWeight<T>,
         exec: &ExecutionContext,
     ) -> Result<ScratchTensor<T, T>> {
         let Some(collective) = &self.collective else {
@@ -882,9 +1249,15 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                     } else {
                         None
                     };
+                    let qn = if w.qkv.is_fp8() || w.z.is_fp8() {
+                        Some(quantize_input_1x128(scratch, &n, exec)?)
+                    } else {
+                        None
+                    };
                     let qkv = self.mixer_projection(
                         scratch,
                         &n,
+                        qn.as_ref(),
                         w.qkv.clone(),
                         global.linear_num_key_heads * GDN_QK_CHANNELS_PER_HEAD
                             + global.linear_num_value_heads * GDN_VALUE_HEAD_DIM,
@@ -923,10 +1296,12 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                     let z = self.mixer_projection(
                         scratch,
                         &n,
+                        qn.as_ref(),
                         w.z.clone(),
                         global.linear_num_value_heads * GDN_VALUE_HEAD_DIM,
                         exec,
                     )?;
+                    drop(qn);
                     let mut core = scratch.activation(&[rows, vh * GDN_VALUE_HEAD_DIM], exec)?;
 
                     {
@@ -998,9 +1373,15 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                 }
                 Mixer::Attention(w) => {
                     let _mixer = ScopedRange::new(c"qwen3_5.mixer.gqa");
+                    let qn = if w.q.is_fp8() || w.k.is_fp8() || w.v.is_fp8() {
+                        Some(quantize_input_1x128(scratch, &n, exec)?)
+                    } else {
+                        None
+                    };
                     let qg = self.mixer_projection(
                         scratch,
                         &n,
+                        qn.as_ref(),
                         w.q.clone(),
                         global.num_attention_heads * GATED_QUERY_HEAD_DIM,
                         exec,
@@ -1008,6 +1389,7 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                     let raw_k = self.mixer_projection(
                         scratch,
                         &n,
+                        qn.as_ref(),
                         w.k.clone(),
                         global.num_key_value_heads * ATTENTION_HEAD_DIM,
                         exec,
@@ -1015,10 +1397,12 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                     let raw_v = self.mixer_projection(
                         scratch,
                         &n,
+                        qn.as_ref(),
                         w.v.clone(),
                         global.num_key_value_heads * ATTENTION_HEAD_DIM,
                         exec,
                     )?;
+                    drop(qn);
                     let mut q = scratch
                         .activation(&[rows, c.num_attention_heads * ATTENTION_HEAD_DIM], exec)?;
 
@@ -1221,6 +1605,17 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
             };
             let top = c.num_experts_per_tok;
             let i = c.moe_intermediate_size;
+            // Quantize post-norm hidden `n` once and reuse across routed gate_up,
+            // shared_gate, and shared_up (eliminates 2 redundant quantize launches/layer).
+            let qn_moe = if start_shared.is_ok()
+                && (layer.gate_up.is_fp8()
+                    || (shared_layer.is_none()
+                        && (layer.shared_gate.is_fp8() || layer.shared_up.is_fp8())))
+            {
+                Some(quantize_input_1x128(scratch, &n, exec)?)
+            } else {
+                None
+            };
             let routed_result = if start_shared.is_ok() {
                 (|| -> Result<_> {
                     let logits = {
@@ -1248,8 +1643,10 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                     {
                         let _range = ScopedRange::new(c"qwen3_5.moe.expert.gate_up");
                         expert_project(
+                            scratch,
                             &mut gu,
                             &n,
+                            qn_moe.as_ref(),
                             layer.gate_up.clone(),
                             &selected,
                             top,
@@ -1271,8 +1668,10 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                     {
                         let _range = ScopedRange::new(c"qwen3_5.moe.expert.down");
                         expert_project(
+                            scratch,
                             &mut routed,
                             &activated,
+                            None,
                             layer.down.clone(),
                             &selected,
                             1,
@@ -1314,19 +1713,35 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                     let _range = ScopedRange::new(c"qwen3_5.moe.shared");
                     let mut shared_act =
                         scratch.activation(&[rows, c.shared_expert_intermediate_size], exec)?;
-                    if T::DTYPE == bf16::DTYPE {
+                    if let (true, Some(sg), Some(su)) = (
+                        T::DTYPE == bf16::DTYPE,
+                        layer.shared_gate.dense(),
+                        layer.shared_up.dense(),
+                    ) {
                         let _range = ScopedRange::new(c"qwen3_5.moe.shared.gate_up_swiglu");
                         kernels::shared_gate_up_vector(
                             (&mut shared_act).partition([1, 4]),
                             &*n,
-                            layer.shared_gate.clone(),
-                            layer.shared_up.clone(),
+                            sg.clone(),
+                            su.clone(),
                         )
                         .generics(vec![T::DTYPE.to_string(), h.to_string()])
                         .execute(exec)?;
                     } else {
-                        let gate = linear(scratch, &n, layer.shared_gate.clone(), exec)?;
-                        let up = linear(scratch, &n, layer.shared_up.clone(), exec)?;
+                        let gate = linear_with_prequant(
+                            scratch,
+                            &n,
+                            qn_moe.as_ref(),
+                            layer.shared_gate.clone(),
+                            exec,
+                        )?;
+                        let up = linear_with_prequant(
+                            scratch,
+                            &n,
+                            qn_moe.as_ref(),
+                            layer.shared_up.clone(),
+                            exec,
+                        )?;
                         let _range = ScopedRange::new(c"qwen3_5.moe.shared.swiglu");
                         shared::swiglu(
                             (&mut shared_act).partition([1, SHARED_POINTWISE_COLUMNS]),
@@ -1350,6 +1765,7 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                 drop(scratch.activation(&[1], exec)?);
                 None
             };
+            drop(qn_moe);
             let shared_out: &Tensor<T> = shared_layer.map_or_else(
                 || &*shared_scratch.as_ref().unwrap().0,
                 |_| &shared_graph.unwrap().output,
@@ -1426,10 +1842,73 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
     }
 }
 
-unsafe fn expert_project<T: DType>(
+struct QuantizedInput<T: DType> {
+    q: ScratchTensor<T, u8>,
+    scale: ScratchTensor<T, f32>,
+}
+
+unsafe fn quantize_input_1x128<T: DType + DeviceCopy>(
+    scratch: &mut Scratch<T>,
+    x: &Tensor<T>,
+    exec: &ExecutionContext,
+) -> Result<QuantizedInput<T>> {
+    let _range = ScopedRange::new(c"qwen3_5.fp8.quantize_act");
+    let rows = x.shape()[0] as usize;
+    let cols = x.shape()[1] as usize;
+    let k_blocks = cols.div_ceil(FP8_BLOCK_SIZE);
+    let mut q = scratch.byte(&[rows, cols], exec)?;
+    let mut scale = scratch.float(&[rows, k_blocks], exec)?;
+    fp8::quantize_act_fp8_1x128(
+        (&mut q).partition([1, FP8_BLOCK_SIZE]),
+        (&mut scale).partition([1, 1]),
+        x,
+    )
+    .generics(vec![T::DTYPE.to_string()])
+    .execute(exec)?;
+    Ok(QuantizedInput { q, scale })
+}
+
+unsafe fn project_fp8_block<T: DType + DeviceCopy, O: DType>(
+    scratch: &mut Scratch<T>,
+    out: &mut Tensor<O>,
+    x: &Tensor<T>,
+    prequant: Option<&QuantizedInput<T>>,
+    w: Fp8BlockWeight,
+    exec: &ExecutionContext,
+) -> Result<()> {
+    let owned;
+    let qn = match prequant {
+        Some(existing) => existing,
+        None => {
+            owned = quantize_input_1x128(scratch, x, exec)?;
+            &owned
+        }
+    };
+    let _range = ScopedRange::new(c"qwen3_5.fp8.linear");
+    fp8::linear_fp8_block(
+        out.partition([LINEAR_TILE_ROWS, LINEAR_TILE_COLUMNS]),
+        &*qn.q,
+        &*qn.scale,
+        w.weight,
+        w.scale_inv,
+    )
+    .generics(vec![
+        O::DTYPE.to_string(),
+        x.shape()[1].to_string(),
+        LINEAR_TILE_ROWS.to_string(),
+        LINEAR_TILE_COLUMNS.to_string(),
+        LINEAR_TILE_REDUCTION.to_string(),
+    ])
+    .execute(exec)?;
+    Ok(())
+}
+
+unsafe fn expert_project<T: DType + DeviceCopy>(
+    scratch: &mut Scratch<T>,
     out: &mut Tensor<T>,
     x: &Tensor<T>,
-    weight: Weight<T>,
+    prequant: Option<&QuantizedInput<T>>,
+    weight: LinearWeight<T>,
     selected: &Tensor<i32>,
     input_repeat: usize,
     first_expert: Option<usize>,
@@ -1441,24 +1920,68 @@ unsafe fn expert_project<T: DType>(
         out.shape()[1].to_string(),
         selected.shape()[1].to_string(),
     ];
-    macro_rules! project {
-        ($kernel:ident $(, $offset:expr)?) => {
-            kernels::$kernel(out.partition([1, EXPERT_OUTPUT_COLUMNS]), x, weight, selected, input_repeat as i32 $(, $offset as i32)?)
-                .generics(generics).execute(exec)?
-        };
-    }
-    match (T::DTYPE == bf16::DTYPE, first_expert) {
-        (true, None) => {
-            project!(expert_mma);
+    match weight {
+        LinearWeight::Fp8Block(fp8_w) => {
+            let owned;
+            let qn = match prequant {
+                Some(existing) => existing,
+                None => {
+                    owned = quantize_input_1x128(scratch, x, exec)?;
+                    &owned
+                }
+            };
+            let _range = ScopedRange::new(c"qwen3_5.fp8.expert");
+            match first_expert {
+                None => {
+                    fp8::expert_mma_fp8_block(
+                        out.partition([1, EXPERT_OUTPUT_COLUMNS]),
+                        &*qn.q,
+                        &*qn.scale,
+                        fp8_w.weight,
+                        fp8_w.scale_inv,
+                        selected,
+                        input_repeat as i32,
+                    )
+                    .generics(generics)
+                    .execute(exec)?;
+                }
+                Some(offset) => {
+                    fp8::expert_mma_fp8_block_partition(
+                        out.partition([1, EXPERT_OUTPUT_COLUMNS]),
+                        &*qn.q,
+                        &*qn.scale,
+                        fp8_w.weight,
+                        fp8_w.scale_inv,
+                        selected,
+                        input_repeat as i32,
+                        offset as i32,
+                    )
+                    .generics(generics)
+                    .execute(exec)?;
+                }
+            }
         }
-        (true, Some(offset)) => {
-            project!(expert_mma_partition, offset);
-        }
-        (false, None) => {
-            project!(expert);
-        }
-        (false, Some(offset)) => {
-            project!(expert_partition, offset);
+        LinearWeight::Dense(dense_w) => {
+            macro_rules! project {
+                ($kernel:ident $(, $offset:expr)?) => {
+                    kernels::$kernel(out.partition([1, EXPERT_OUTPUT_COLUMNS]), x, dense_w, selected, input_repeat as i32 $(, $offset as i32)?)
+                        .generics(generics).execute(exec)?
+                };
+            }
+            match (T::DTYPE == bf16::DTYPE, first_expert) {
+                (true, None) => {
+                    project!(expert_mma);
+                }
+                (true, Some(offset)) => {
+                    project!(expert_mma_partition, offset);
+                }
+                (false, None) => {
+                    project!(expert);
+                }
+                (false, Some(offset)) => {
+                    project!(expert_partition, offset);
+                }
+            }
         }
     }
     Ok(())
@@ -1469,14 +1992,34 @@ unsafe fn shared_moe_into<T: DType>(
     layer: &Layer<T>,
     exec: &ExecutionContext,
 ) -> Result<()> {
+    let shared_gate = layer
+        .shared_gate
+        .dense()
+        .expect("shared_moe_into requires dense shared_gate")
+        .clone();
+    let shared_up = layer
+        .shared_up
+        .dense()
+        .expect("shared_moe_into requires dense shared_up")
+        .clone();
+    let shared_down = layer
+        .shared_down
+        .dense()
+        .expect("shared_moe_into requires dense shared_down")
+        .clone();
+    let shared_router = layer
+        .shared_router
+        .dense()
+        .expect("shared_moe_into requires dense shared_router")
+        .clone();
     let hidden = buffers.input.shape()[1].to_string();
     {
         let _range = ScopedRange::new(c"qwen3_5.moe.shared.gate_up_swiglu");
         kernels::shared_gate_up_vector(
             (&mut buffers.activation).partition([1, 4]),
             &buffers.input,
-            layer.shared_gate.clone(),
-            layer.shared_up.clone(),
+            shared_gate,
+            shared_up,
         )
         .generics(vec![T::DTYPE.to_string(), hidden.clone()])
         .execute(exec)?;
@@ -1484,7 +2027,7 @@ unsafe fn shared_moe_into<T: DType>(
     project_mma(
         &mut buffers.output,
         &buffers.activation,
-        layer.shared_down.clone(),
+        shared_down,
         &buffers.bias,
         exec,
     )?;
@@ -1493,7 +2036,7 @@ unsafe fn shared_moe_into<T: DType>(
         kernels::linear_vector(
             (&mut buffers.gate).partition([1, 4]),
             &buffers.input,
-            layer.shared_router.clone(),
+            shared_router,
         )
         .generics(vec![T::DTYPE.to_string(), T::DTYPE.to_string(), hidden])
         .execute(exec)?;
@@ -1520,34 +2063,66 @@ unsafe fn normalize<T: DType + DeviceCopy>(
 unsafe fn linear<T: DType + DeviceCopy>(
     scratch: &mut Scratch<T>,
     x: &Tensor<T>,
-    w: Weight<T>,
+    w: LinearWeight<T>,
     exec: &ExecutionContext,
 ) -> Result<ScratchTensor<T, T>> {
-    let out = scratch.activation(&[x.shape()[0] as usize, w.shape()[0] as usize], exec)?;
-    let bias = scratch.activation(&[1], exec)?;
-    project(out, x, w, &bias, exec)
+    linear_with_prequant(scratch, x, None, w, exec)
+}
+unsafe fn linear_with_prequant<T: DType + DeviceCopy>(
+    scratch: &mut Scratch<T>,
+    x: &Tensor<T>,
+    prequant: Option<&QuantizedInput<T>>,
+    w: LinearWeight<T>,
+    exec: &ExecutionContext,
+) -> Result<ScratchTensor<T, T>> {
+    let mut out = scratch.activation(&[x.shape()[0] as usize, w.shape()[0] as usize], exec)?;
+    match w {
+        LinearWeight::Fp8Block(fp8_w) => {
+            project_fp8_block(scratch, &mut out, x, prequant, fp8_w, exec)?;
+            Ok(out)
+        }
+        LinearWeight::Dense(dense_w) => {
+            let bias = scratch.activation(&[1], exec)?;
+            project(out, x, dense_w, &bias, exec)
+        }
+    }
 }
 unsafe fn linear_mma<T: DType + DeviceCopy>(
     scratch: &mut Scratch<T>,
     x: &Tensor<T>,
-    w: Weight<T>,
+    w: LinearWeight<T>,
     exec: &ExecutionContext,
 ) -> Result<ScratchTensor<T, T>> {
     let mut out = scratch.activation(&[x.shape()[0] as usize, w.shape()[0] as usize], exec)?;
-    let bias = scratch.activation(&[1], exec)?;
-    project_mma(&mut out, x, w, &bias, exec)?;
+    match w {
+        LinearWeight::Fp8Block(fp8_w) => {
+            project_fp8_block(scratch, &mut out, x, None, fp8_w, exec)?;
+        }
+        LinearWeight::Dense(dense_w) => {
+            let bias = scratch.activation(&[1], exec)?;
+            project_mma(&mut out, x, dense_w, &bias, exec)?;
+        }
+    }
     Ok(out)
 }
 
 unsafe fn linear_f32<T: DType + DeviceCopy>(
     scratch: &mut Scratch<T>,
     x: &Tensor<T>,
-    w: Weight<T>,
+    w: LinearWeight<T>,
     exec: &ExecutionContext,
 ) -> Result<ScratchTensor<T, f32>> {
-    let out = scratch.float(&[x.shape()[0] as usize, w.shape()[0] as usize], exec)?;
-    let bias = scratch.activation(&[1], exec)?;
-    project(out, x, w, &bias, exec)
+    let mut out = scratch.float(&[x.shape()[0] as usize, w.shape()[0] as usize], exec)?;
+    match w {
+        LinearWeight::Fp8Block(fp8_w) => {
+            project_fp8_block(scratch, &mut out, x, None, fp8_w, exec)?;
+            Ok(out)
+        }
+        LinearWeight::Dense(dense_w) => {
+            let bias = scratch.activation(&[1], exec)?;
+            project(out, x, dense_w, &bias, exec)
+        }
+    }
 }
 unsafe fn project<T: DType, O: DType>(
     mut out: ScratchTensor<T, O>,

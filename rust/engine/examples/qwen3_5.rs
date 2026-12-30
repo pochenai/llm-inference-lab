@@ -6,9 +6,10 @@ use cuda_async::scheduling_policies::SchedulingPolicy;
 use engine::{
     runner::{
         kv_pool::KVPool,
+        loader::WeightLoader,
         model::{
-            CausalModel, Qwen3_5Engine, Qwen3_5ParallelConfig, Qwen3_5ParallelEngine,
-            Qwen3_5ParallelStatePool, Qwen3_5StatePool,
+            inspect_mtp_contract, CausalModel, Qwen3_5Engine, Qwen3_5ParallelConfig,
+            Qwen3_5ParallelEngine, Qwen3_5ParallelStatePool, Qwen3_5StatePool,
         },
         model_runner::RunnerBuilder,
     },
@@ -131,9 +132,29 @@ async fn main() -> Result<()> {
     } else {
         model
     };
+    if let Ok(loader) = WeightLoader::new(&args.model_dir) {
+        if loader.tensor_names().any(|name| name.starts_with("mtp.")) {
+            if let Some(mtp) = inspect_mtp_contract(&loader, model.config())? {
+                eprintln!(
+                    "MTP contract verified: layers={} tensors={} fp8_proj={} unquant_proj={} scales={} per_expert={}",
+                    mtp.num_hidden_layers,
+                    mtp.total_tensors,
+                    mtp.fp8_projections,
+                    mtp.unquantized_projections,
+                    mtp.scale_tensors,
+                    mtp.per_expert_layout
+                );
+            }
+        }
+    }
     eprintln!(
-        "Loaded {} weight bytes in {:.2}s",
+        "Loaded {} weight bytes ({}) in {:.2}s",
         model.weight_bytes(),
+        if model.config().is_fp8() {
+            "fp8"
+        } else {
+            "bf16"
+        },
         started.elapsed().as_secs_f64()
     );
     let (ids, max_seq_len) = encode(&args, model.tokenizer(), &text)?;
@@ -147,6 +168,11 @@ async fn main() -> Result<()> {
     );
     let pool = Qwen3_5StatePool::new(&model, model.kv_pool_config(max_seq_len)?, &policy).await?;
     if let Some(path) = &args.logits {
+        eprintln!(
+            "Prompt ids ({}): {}",
+            ids.len(),
+            ids.iter().map(u32::to_string).collect::<Vec<_>>().join(",")
+        );
         let mut context = model.new_context(max_seq_len).await?;
         let (_, logits) = model.step_with_logits(&ids, &mut context).await?;
         write_logits(path, logits)?;

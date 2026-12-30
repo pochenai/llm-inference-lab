@@ -1667,3 +1667,20 @@ TCP connect so heterogeneous layouts (e.g., P `(1,1,1)` -> D `(2,2,2)` or the
 reverse with `--dtype f32`) work without duplicating peer layout flags. This
 validates same-host host-memory TCP on the tiny fixture; RDMA, multi-node, and
 dual-resident 35B serving remain outside this checkpoint.
+
+### Qwen3.5-35B-A3B-FP8 block-scaled execution (W13)
+
+`runner::model::qwen3_5::fp8` supports the official `Qwen3.5-35B-A3B-FP8`
+checkpoint (`quant_method = "fp8"`, dynamic `1x128` activations, `128x128`
+weight blocks, `modules_to_not_convert`, per-expert 2D or fused 3D MoE, and
+MTP contract validation via `inspect_mtp_contract`):
+
+- Weights remain raw `u8` OCP E4M3FN (`FrozenWeight<u8>`) + FP32
+  `weight_scale_inv` without BF16 expansion, fitting 35B on a single 48 GiB
+  RTX 4090 (`33.26 GiB` weights, `34.10 GiB` peak VRAM) or `18.50 GiB/GPU`
+  under 2-GPU TP=2/EP=2 NCCL.
+- `WeightLoader` caches parsed Safetensors shard metadata once per shard,
+  keeping 35B per-expert FP8 load times at ~28 s (1 GPU) / ~32 s (2-GPU TP=2/EP=2).
+- `examples/qwen3_5.rs`, `benches/qwen3_5.rs`, and `examples/qwen3_5_reference.py`
+  all detect FP8 checkpoints automatically. See `rust/docs/w13.md` for full
+  correctness tolerances, memory peaks, and reproduction commands.

@@ -11,8 +11,9 @@ use cutile::{
 };
 
 use super::{
-    collective::Collective, weights::FrozenWeight, Qwen3_5Config, Qwen3_5Context, Qwen3_5Engine,
-    Qwen3_5TextConfig,
+    collective::Collective,
+    weights::{Fp8BlockWeight, FrozenWeight},
+    Qwen3_5Config, Qwen3_5Context, Qwen3_5Engine, Qwen3_5TextConfig,
 };
 use crate::runner::{
     loader::{HostTensor, WeightElement, WeightLoader},
@@ -264,6 +265,138 @@ impl Partition {
         }
         Ok(host)
     }
+
+    /// Partition a `[ceil(N / block_n), ceil(K / block_k)]` (or `[E, ceil(N / block_n), ceil(K / block_k)]`)
+    /// FP8 `weight_scale_inv` tensor in lockstep with `self.host(weight_name, ...)`.
+    pub fn host_fp8_scale(
+        self,
+        weight_name: &str,
+        mut scale: HostTensor<f32>,
+        c: &Qwen3_5TextConfig,
+        block_n: usize,
+        block_k: usize,
+    ) -> Result<HostTensor<f32>> {
+        if self.attention_size == 1 && self.ep_size == 1 {
+            return Ok(scale);
+        }
+        let scale_range = |r: Range<usize>, block: usize| -> Result<Range<usize>> {
+            ensure!(
+                r.start % block == 0 && r.end % block == 0,
+                "{weight_name}: TP range {r:?} is not aligned to FP8 block size {block}"
+            );
+            Ok(r.start / block..r.end / block)
+        };
+        let kh = c.linear_num_key_heads * c.linear_key_head_dim;
+        let vh = c.linear_num_value_heads * c.linear_value_head_dim;
+        let (rows, expected_rows) = if self.ep_size > 1 && weight_name.contains(".mlp.experts.") {
+            (
+                vec![
+                    self.expert_rank() * (c.num_experts / self.ep_size)
+                        ..(self.expert_rank() + 1) * (c.num_experts / self.ep_size),
+                ],
+                c.num_experts,
+            )
+        } else if weight_name.ends_with("linear_attn.in_proj_qkv.weight") {
+            ensure!(
+                (2 * kh + vh) % block_n == 0,
+                "{weight_name}: global QKV width not divisible by FP8 block_n"
+            );
+            (
+                vec![
+                    scale_range(
+                        self.key_range(c.linear_num_key_heads, c.linear_key_head_dim),
+                        block_n,
+                    )?,
+                    scale_range(
+                        shift(
+                            self.key_range(c.linear_num_key_heads, c.linear_key_head_dim),
+                            kh,
+                        ),
+                        block_n,
+                    )?,
+                    scale_range(shift(self.range(vh), 2 * kh), block_n)?,
+                ],
+                (2 * kh + vh) / block_n,
+            )
+        } else if weight_name.ends_with("linear_attn.in_proj_z.weight") {
+            ensure!(
+                vh % block_n == 0,
+                "{weight_name}: vh not divisible by {block_n}"
+            );
+            (vec![scale_range(self.range(vh), block_n)?], vh / block_n)
+        } else if weight_name.ends_with("self_attn.q_proj.weight") {
+            let total = c.num_attention_heads * 2 * c.head_dim;
+            ensure!(
+                total % block_n == 0,
+                "{weight_name}: q_proj width not divisible by {block_n}"
+            );
+            (
+                vec![scale_range(self.range(total), block_n)?],
+                total / block_n,
+            )
+        } else if weight_name.ends_with("self_attn.k_proj.weight")
+            || weight_name.ends_with("self_attn.v_proj.weight")
+        {
+            let total = c.num_key_value_heads * c.head_dim;
+            ensure!(
+                total % block_n == 0,
+                "{weight_name}: kv_proj width not divisible by {block_n}"
+            );
+            (
+                vec![scale_range(
+                    self.key_range(c.num_key_value_heads, c.head_dim),
+                    block_n,
+                )?],
+                total / block_n,
+            )
+        } else {
+            (vec![], 0)
+        };
+        if !rows.is_empty() {
+            ensure!(
+                scale.shape.first() == Some(&expected_rows),
+                "{weight_name}: incorrect global FP8 scale rows (expected {expected_rows}, got {:?})",
+                scale.shape
+            );
+            let stride = scale.shape[1..].iter().product::<usize>();
+            let mut data = Vec::new();
+            let mut count = 0;
+            for range in rows {
+                ensure!(
+                    range.end <= scale.shape[0],
+                    "{weight_name}: invalid TP scale row range"
+                );
+                data.extend_from_slice(&scale.data[range.start * stride..range.end * stride]);
+                count += range.len();
+            }
+            scale.shape[0] = count;
+            scale.data = data;
+        } else if weight_name.ends_with("linear_attn.out_proj.weight")
+            || weight_name.ends_with("self_attn.o_proj.weight")
+        {
+            let total_k = if weight_name.ends_with("linear_attn.out_proj.weight") {
+                vh
+            } else {
+                c.num_attention_heads * c.head_dim
+            };
+            ensure!(
+                total_k % block_k == 0
+                    && scale.shape.len() == 2
+                    && scale.shape[1] == total_k / block_k,
+                "{weight_name}: invalid global FP8 scale columns {:?}",
+                scale.shape
+            );
+            let width = scale.shape[1];
+            let columns = scale_range(self.range(total_k), block_k)?;
+            scale.data = scale
+                .data
+                .chunks_exact(width)
+                .flat_map(|row| row[columns.clone()].iter().copied())
+                .collect();
+            scale.shape[1] = columns.len();
+        }
+        Ok(scale)
+    }
 }
 
 fn shift(range: Range<usize>, offset: usize) -> Range<usize> {
@@ -272,12 +405,14 @@ fn shift(range: Range<usize>, offset: usize) -> Range<usize> {
 
 pub(super) struct Replicas<T: DType> {
     pub weights: HashMap<String, FrozenWeight<T>>,
+    pub fp8_weights: HashMap<String, Fp8BlockWeight>,
     pub norms: HashMap<String, FrozenWeight<f32>>,
 }
 impl<T: DType> Default for Replicas<T> {
     fn default() -> Self {
         Self {
             weights: HashMap::new(),
+            fp8_weights: HashMap::new(),
             norms: HashMap::new(),
         }
     }

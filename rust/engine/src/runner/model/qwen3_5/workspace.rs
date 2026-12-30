@@ -27,6 +27,7 @@ struct Bank<T: DType> {
     activations: Vec<Arc<Slot<T>>>,
     floats: Vec<Arc<Slot<f32>>>,
     integers: Vec<Arc<Slot<i32>>>,
+    bytes: Vec<Arc<Slot<u8>>>,
 }
 
 struct Workspace<T: DType> {
@@ -82,6 +83,7 @@ impl<T: DType> WorkspacePool<T> {
                     activations: Vec::new(),
                     floats: Vec::new(),
                     integers: Vec::new(),
+                    bytes: Vec::new(),
                 }),
             });
         state.metrics.cached_workspaces = state.idle.len();
@@ -95,7 +97,7 @@ impl<T: DType> WorkspacePool<T> {
         Ok(Scratch {
             lease,
             bank: 2,
-            cursors: [0; 3],
+            cursors: [0; 4],
         })
     }
 }
@@ -124,24 +126,24 @@ impl<T: DType> Drop for Lease<T> {
 pub(super) struct Scratch<T: DType> {
     lease: Arc<Lease<T>>,
     bank: usize,
-    cursors: [usize; 3],
+    cursors: [usize; 4],
 }
 
 impl<T: DType + DeviceCopy> Scratch<T> {
     pub(super) fn reset(&mut self) {
         self.bank = 2;
-        self.cursors = [0; 3];
+        self.cursors = [0; 4];
     }
 
     pub(super) fn layer(&mut self, delta: bool) {
         self.bank = usize::from(!delta);
-        self.cursors = [0; 3];
+        self.cursors = [0; 4];
     }
 
     pub(super) fn head(&mut self) {
         self.bank = 2;
         // Hidden and residual are the first two global activation slots.
-        self.cursors = [2, 0, 0];
+        self.cursors = [2, 0, 0, 0];
     }
 
     pub(super) unsafe fn activation(
@@ -164,6 +166,13 @@ impl<T: DType + DeviceCopy> Scratch<T> {
         exec: &ExecutionContext,
     ) -> Result<ScratchTensor<T, i32>> {
         self.get(shape, exec, 2, |bank| &mut bank.integers)
+    }
+    pub(super) unsafe fn byte(
+        &mut self,
+        shape: &[usize],
+        exec: &ExecutionContext,
+    ) -> Result<ScratchTensor<T, u8>> {
+        self.get(shape, exec, 3, |bank| &mut bank.bytes)
     }
 
     unsafe fn get<O: DType + DeviceCopy>(
