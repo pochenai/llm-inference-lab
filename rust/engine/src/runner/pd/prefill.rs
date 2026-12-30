@@ -253,11 +253,18 @@ where
         let mut awaiting_accept = HashMap::<TransferId, PendingOffer>::new();
         let mut ready_to_submit = VecDeque::<ReadySubmission>::new();
         let mut in_flight = HashMap::<TransferId, RequestId>::new();
+        let mut abort_notify_client = std::collections::HashSet::<TransferId>::new();
         let mut next_transfer_id = 1u64;
         let mut commands_open = true;
         let mut control_open = true;
 
         loop {
+            if !control_open {
+                while let Some(req) = waiting.pop_front() {
+                    self.fail_client(req.assigned_request_id(), EngineError::ChannelClosed);
+                }
+            }
+
             // 1. Pump ready-to-submit transfers whenever active transfer capacity allows.
             while self.transfer_rt.metrics().active_sources
                 < self.config.transfer_config.max_active_transfers
@@ -279,10 +286,16 @@ where
                         });
                     }
                     Err(err) => {
-                        let _ = self.control_tx.send(PdControlToDecode::HandoffAbort {
-                            transfer,
-                            reason: err.to_string(),
-                        });
+                        if self
+                            .control_tx
+                            .send(PdControlToDecode::HandoffAbort {
+                                transfer,
+                                reason: err.to_string(),
+                            })
+                            .is_err()
+                        {
+                            self.fail_client(request_id, EngineError::Internal(err.to_string()));
+                        }
                     }
                 }
             }
@@ -462,6 +475,12 @@ where
                         }
                         None => {
                             control_open = false;
+                            while let Some(req) = waiting.pop_front() {
+                                self.fail_client(
+                                    req.assigned_request_id(),
+                                    EngineError::ChannelClosed,
+                                );
+                            }
                             for (_, pending) in awaiting_accept.drain() {
                                 drop(pending.regions);
                                 self.fail_client(pending.request_id, EngineError::ChannelClosed);
@@ -469,6 +488,10 @@ where
                             for ready in ready_to_submit.drain(..) {
                                 drop(ready.regions);
                                 self.fail_client(ready.request_id, EngineError::ChannelClosed);
+                            }
+                            for &transfer in in_flight.keys() {
+                                self.transfer_rt.abort(transfer, TransferRole::Source);
+                                abort_notify_client.insert(transfer);
                             }
                         }
                     }
@@ -491,6 +514,7 @@ where
                         .collect();
                     for (transfer, request_id, res) in completed {
                         in_flight.remove(&transfer);
+                        let peer_disconnected = abort_notify_client.remove(&transfer);
                         match res {
                             Ok(()) => {
                                 self.emit_phase(PdPhaseEvent::SourceDrained {
@@ -499,10 +523,17 @@ where
                                 });
                             }
                             Err(err) => {
-                                let _ = self.control_tx.send(PdControlToDecode::HandoffAbort {
-                                    transfer,
-                                    reason: err.to_string(),
-                                });
+                                if peer_disconnected
+                                    || self
+                                        .control_tx
+                                        .send(PdControlToDecode::HandoffAbort {
+                                            transfer,
+                                            reason: err.to_string(),
+                                        })
+                                        .is_err()
+                                {
+                                    self.fail_client(request_id, err);
+                                }
                             }
                         }
                     }

@@ -4,6 +4,7 @@
 mod decode;
 mod prefill;
 mod qwen3_5_adapter;
+pub mod tcp;
 
 #[cfg(test)]
 mod tests;
@@ -25,6 +26,10 @@ pub use crate::scheduler::WorkerRole;
 pub use decode::{DecodeRunner, DecodeRunnerConfig};
 pub use prefill::{PrefillRunner, PrefillRunnerConfig};
 pub use qwen3_5_adapter::Qwen3_5ShardTransferAdapter;
+pub use tcp::{
+    PdPeerInfo, TcpDecodeChannels, TcpDecodeServer, TcpPdForwarder, TcpPrefillChannels,
+    TcpPrefillServer,
+};
 
 /// Control messages sent from a Prefill Runner to its paired Decode Runner.
 #[derive(Debug)]

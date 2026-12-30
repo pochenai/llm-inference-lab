@@ -1622,3 +1622,37 @@ QWEN35_TEST_MODEL=/absolute/path/to/tiny \
   cargo test --release --offline --manifest-path rust/Cargo.toml -p engine \
   --features nccl,mooncake runner::pd::tests -- --include-ignored --nocapture
 ```
+
+To run separate Prefill and Decode OS processes over the lightweight TCP control
+plane (`runner::pd::tcp`) and Mooncake TE TCP data plane, routed through
+`Scheduler`:
+
+```bash
+# Single-command two-process self-check (spawns P and D child PIDs and compares vs Unified)
+cargo run --release --offline --manifest-path rust/Cargo.toml -p engine \
+  --features nccl,mooncake --example qwen3_5_pd -- \
+  demo --model-dir /absolute/path/to/tiny --p-tp 2 --p-ep 2 --d-tp 2 --d-ep 2 \
+  --dtype bf16 --concurrent --max-new-tokens 8 --prompt "hello world" --prompt "rust inference"
+
+# Or start Decode, Prefill, and Router separately in three terminals:
+cargo run --release --offline --manifest-path rust/Cargo.toml -p engine \
+  --features nccl,mooncake --example qwen3_5_pd -- \
+  decode --model-dir /absolute/path/to/tiny --control-addr 127.0.0.1:30001 \
+  --tp 2 --attention-tp 2 --ep 2 --simulate
+
+cargo run --release --offline --manifest-path rust/Cargo.toml -p engine \
+  --features nccl,mooncake --example qwen3_5_pd -- \
+  prefill --model-dir /absolute/path/to/tiny --control-addr 127.0.0.1:30000 \
+  --decode-addr 127.0.0.1:30001 --tp 2 --attention-tp 2 --ep 2 --simulate
+
+cargo run --release --offline --manifest-path rust/Cargo.toml -p engine \
+  --features nccl,mooncake --example qwen3_5_pd -- \
+  route --prefill-addr 127.0.0.1:30000 --decode-addr 127.0.0.1:30001 \
+  --prompt "hello world" --max-new-tokens 16
+```
+
+Prefill and Decode exchange `(tp, attention_tp, ep, dtype, namespace)` during
+TCP connect so heterogeneous layouts (e.g., P `(1,1,1)` -> D `(2,2,2)` or the
+reverse with `--dtype f32`) work without duplicating peer layout flags. This
+validates same-host host-memory TCP on the tiny fixture; RDMA, multi-node, and
+dual-resident 35B serving remain outside this checkpoint.

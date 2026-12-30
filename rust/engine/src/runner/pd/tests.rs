@@ -1681,3 +1681,679 @@ async fn qwen3_5_pd_mooncake_tcp_matches_unified() {
     let _ = p_handle.await;
     let _ = d_handle.await;
 }
+
+#[tokio::test]
+async fn pd_ignores_duplicate_and_stale_control_and_transfer_events() {
+    let _gpu = crate::runner::GPU_TEST_LOCK.lock().await;
+    let hub = ControlledTransferHub::new();
+    let (p_model, _) = MockModel::new(None);
+    let (d_model, _) = MockModel::new(None);
+    let p_pool = MockPool::new(2, 16, 16);
+    let d_pool = MockPool::new(2, 16, 16);
+
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (reply_tx, reply_rx) = mpsc::unbounded_channel();
+    let (p2d_tx, p2d_rx) = mpsc::unbounded_channel();
+    let (d2p_tx, d2p_rx) = mpsc::unbounded_channel();
+    let (phase_tx, mut phase_rx) = mpsc::unbounded_channel();
+
+    let p2d_inject = p2d_tx.clone();
+    let d2p_inject = d2p_tx.clone();
+
+    let prefill = PrefillRunner::new(
+        p_model,
+        p_pool.clone(),
+        gpu_policy(),
+        Arc::new(MockAdapter),
+        hub.endpoint(),
+        PrefillRunnerConfig {
+            namespace: NS,
+            ..Default::default()
+        },
+        cmd_rx,
+        reply_tx.clone(),
+        p2d_tx,
+        d2p_rx,
+    )
+    .unwrap()
+    .with_phase_observer(phase_tx.clone());
+    let decode = DecodeRunner::new(
+        d_model,
+        d_pool.clone(),
+        gpu_policy(),
+        Arc::new(MockAdapter),
+        hub.endpoint(),
+        DecodeRunnerConfig {
+            namespace: NS,
+            ..Default::default()
+        },
+        p2d_rx,
+        d2p_tx,
+        reply_tx,
+    )
+    .unwrap()
+    .with_phase_observer(phase_tx);
+
+    let cancel = CancellationToken::new();
+    let p_handle = tokio::spawn(prefill.run(cancel.clone()));
+    let d_handle = tokio::spawn(decode.run(cancel.clone()));
+    let (scheduler, observer) = build_pd_scheduler(cancel.clone(), cmd_tx, reply_rx);
+
+    // Inject stale control messages for unknown transfer IDs before any real request.
+    p2d_inject
+        .send(PdControlToDecode::HandoffAbort {
+            transfer: TransferId(999),
+            reason: "stale abort".into(),
+        })
+        .unwrap();
+    d2p_inject
+        .send(PdControlToPrefill::HandoffRejected {
+            transfer: TransferId(999),
+            error: EngineError::Internal("stale reject".into()),
+        })
+        .unwrap();
+
+    let mut req = SessionRequest::new(None, "a b".to_owned());
+    req.sampling = Some(SamplingConfig {
+        max_new_tokens: Some(3),
+        ..Default::default()
+    });
+    let stream = Box::pin(scheduler.execute_stream(req).unwrap());
+    let req_id = observer.last_request_id();
+    let ev = wait_phase(
+        &mut phase_rx,
+        |e| matches!(e, PdPhaseEvent::ExportSubmitted { request_id, .. } if *request_id == req_id),
+    )
+    .await;
+    let PdPhaseEvent::ExportSubmitted { transfer, .. } = ev else {
+        unreachable!()
+    };
+
+    // Inject duplicate HandoffOffer for the already-pending transfer ID, plus duplicate
+    // HandoffRejected after P already submitted the transfer.
+    p2d_inject
+        .send(PdControlToDecode::HandoffOffer {
+            request_id: req_id,
+            transfer,
+            namespace: NS,
+            manifest: TransferManifest {
+                transfer,
+                namespace: NS,
+                schema_version: 1,
+                layout_tag: "mock-v1".into(),
+                blocks: vec![],
+            },
+            prompt_tokens: vec![1, 2],
+            first_token: 3,
+            sampling: SamplingConfig {
+                max_new_tokens: Some(3),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+    d2p_inject
+        .send(PdControlToPrefill::HandoffRejected {
+            transfer,
+            error: EngineError::Internal("duplicate late reject".into()),
+        })
+        .unwrap();
+    tokio::task::yield_now().await;
+
+    // Complete the real transfer; duplicate/stale events must not disturb completion.
+    hub.complete_all(transfer).unwrap();
+    let out = collect_scheduler_stream(stream, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(out, "c d e");
+    assert_eq!(observer.generated_tokens(req_id), 3);
+
+    // Late abort after completion is ignored cleanly.
+    p2d_inject
+        .send(PdControlToDecode::HandoffAbort {
+            transfer,
+            reason: "late abort after finish".into(),
+        })
+        .unwrap();
+    wait_phase(
+        &mut phase_rx,
+        |e| matches!(e, PdPhaseEvent::SourceDrained { request_id, .. } if *request_id == req_id),
+    )
+    .await;
+    assert_eq!(p_pool.usage(), (0, 0));
+    assert_eq!(d_pool.usage(), (0, 0));
+
+    drop((p2d_inject, d2p_inject));
+    cancel.cancel();
+    scheduler.wait_stopped().await;
+    let _ = p_handle.await;
+    let _ = d_handle.await;
+}
+
+#[tokio::test]
+async fn pd_partial_failure_isolates_failed_request_while_peer_succeeds() {
+    let _gpu = crate::runner::GPU_TEST_LOCK.lock().await;
+    let hub = ControlledTransferHub::new();
+    let (p_model, _) = MockModel::new(None);
+    let (d_model, _) = MockModel::new(None);
+    let p_pool = MockPool::new(4, 32, 16);
+    let d_pool = MockPool::new(4, 32, 16);
+
+    let p_endpoint = hub.endpoint();
+    let d_endpoint = hub.endpoint();
+    let d_ep_id = d_endpoint.endpoint_id();
+
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (reply_tx, reply_rx) = mpsc::unbounded_channel();
+    let (p2d_tx, p2d_rx) = mpsc::unbounded_channel();
+    let (d2p_tx, d2p_rx) = mpsc::unbounded_channel();
+    let (phase_tx, mut phase_rx) = mpsc::unbounded_channel();
+
+    let prefill = PrefillRunner::new(
+        p_model,
+        p_pool.clone(),
+        gpu_policy(),
+        Arc::new(MockAdapter),
+        p_endpoint,
+        PrefillRunnerConfig {
+            namespace: NS,
+            max_pending_exports: 4,
+            transfer_config: TransferRuntimeConfig {
+                max_active_transfers: 2,
+                max_registered_bytes: 1024 * 1024,
+            },
+        },
+        cmd_rx,
+        reply_tx.clone(),
+        p2d_tx,
+        d2p_rx,
+    )
+    .unwrap()
+    .with_phase_observer(phase_tx.clone());
+    let decode = DecodeRunner::new(
+        d_model,
+        d_pool.clone(),
+        gpu_policy(),
+        Arc::new(MockAdapter),
+        d_endpoint,
+        DecodeRunnerConfig {
+            namespace: NS,
+            max_pending_imports: 4,
+            transfer_config: TransferRuntimeConfig {
+                max_active_transfers: 2,
+                max_registered_bytes: 1024 * 1024,
+            },
+        },
+        p2d_rx,
+        d2p_tx,
+        reply_tx,
+    )
+    .unwrap()
+    .with_phase_observer(phase_tx);
+
+    let cancel = CancellationToken::new();
+    let p_handle = tokio::spawn(prefill.run(cancel.clone()));
+    let d_handle = tokio::spawn(decode.run(cancel.clone()));
+    let (scheduler, observer) = build_pd_scheduler(cancel.clone(), cmd_tx, reply_rx);
+
+    let mut req_a = SessionRequest::new(None, "a b".to_owned());
+    req_a.sampling = Some(SamplingConfig {
+        max_new_tokens: Some(3),
+        ..Default::default()
+    });
+    let stream_a = Box::pin(scheduler.execute_stream(req_a).unwrap());
+    let id_a = observer.last_request_id();
+
+    let mut req_b = SessionRequest::new(None, "d".to_owned());
+    req_b.sampling = Some(SamplingConfig {
+        max_new_tokens: Some(2),
+        ..Default::default()
+    });
+    let stream_b = Box::pin(scheduler.execute_stream(req_b).unwrap());
+    let id_b = observer.last_request_id();
+
+    let mut transfer_a = None;
+    let mut transfer_b = None;
+    while transfer_a.is_none() || transfer_b.is_none() {
+        let ev = wait_phase(&mut phase_rx, |e| {
+            matches!(e, PdPhaseEvent::ExportSubmitted { .. })
+        })
+        .await;
+        if let PdPhaseEvent::ExportSubmitted {
+            request_id,
+            transfer,
+        } = ev
+        {
+            if request_id == id_a {
+                transfer_a = Some(transfer);
+            } else if request_id == id_b {
+                transfer_b = Some(transfer);
+            }
+        }
+    }
+    let transfer_a = transfer_a.unwrap();
+    let transfer_b = transfer_b.unwrap();
+
+    // Fail A while B succeeds concurrently.
+    hub.fail(
+        transfer_a,
+        TransferRole::Source,
+        "partial link error",
+        false,
+    )
+    .unwrap();
+    hub.drain_source(transfer_a).unwrap();
+    hub.drain_destination(d_ep_id, transfer_a);
+    hub.complete_all(transfer_b).unwrap();
+
+    assert!(
+        collect_scheduler_stream(stream_a, Duration::from_secs(5))
+            .await
+            .is_err(),
+        "failed request A must error"
+    );
+    let out_b = collect_scheduler_stream(stream_b, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(out_b, "e f");
+    assert_eq!(observer.generated_tokens(id_b), 2);
+    wait_phase(
+        &mut phase_rx,
+        |e| matches!(e, PdPhaseEvent::SourceDrained { request_id, .. } if *request_id == id_b),
+    )
+    .await;
+    assert_eq!(p_pool.usage(), (0, 0));
+    assert_eq!(d_pool.usage(), (0, 0));
+
+    cancel.cancel();
+    scheduler.wait_stopped().await;
+    let _ = p_handle.await;
+    let _ = d_handle.await;
+}
+
+#[tokio::test]
+async fn pd_cancellation_and_tcp_peer_disconnect_release_all_resources() {
+    let _gpu = crate::runner::GPU_TEST_LOCK.lock().await;
+
+    // Full TCP control + Scheduler forwarder + peer handshake validation + peer disconnect recovery.
+    let hub = ControlledTransferHub::new();
+    let (p_model, _) = MockModel::new(None);
+    let (d_model, _) = MockModel::new(None);
+    let p_pool = MockPool::new(4, 32, 16);
+    let d_pool = MockPool::new(4, 32, 16);
+
+    let d_cancel = CancellationToken::new();
+    let p_cancel = CancellationToken::new();
+    let r_cancel = CancellationToken::new();
+
+    let d_info = PdPeerInfo {
+        tp_size: 2,
+        attention_tp_size: 2,
+        ep_size: 2,
+        dtype: "bf16".into(),
+        namespace: NS,
+    };
+    let d_tcp = TcpDecodeServer::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        d_info.clone(),
+        d_cancel.clone(),
+    )
+    .await
+    .unwrap();
+
+    // Mismatched dtype handshake must be rejected immediately.
+    let bad_info = PdPeerInfo {
+        dtype: "f32".into(),
+        ..d_info.clone()
+    };
+    assert!(TcpPrefillServer::bind_and_connect(
+        "127.0.0.1:0".parse().unwrap(),
+        d_tcp.local_addr,
+        bad_info,
+        p_cancel.clone(),
+    )
+    .await
+    .is_err());
+
+    let p_info = PdPeerInfo {
+        tp_size: 1,
+        attention_tp_size: 1,
+        ep_size: 1,
+        dtype: "bf16".into(),
+        namespace: NS,
+    };
+    let p_tcp = TcpPrefillServer::bind_and_connect(
+        "127.0.0.1:0".parse().unwrap(),
+        d_tcp.local_addr,
+        p_info,
+        p_cancel.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(p_tcp.decode_peer, d_info);
+
+    let (phase_tx, mut phase_rx) = mpsc::unbounded_channel();
+    let prefill = PrefillRunner::new(
+        p_model,
+        p_pool.clone(),
+        gpu_policy(),
+        Arc::new(MockAdapter),
+        hub.endpoint(),
+        PrefillRunnerConfig {
+            namespace: NS,
+            ..Default::default()
+        },
+        p_tcp.command_rx,
+        p_tcp.reply_tx,
+        p_tcp.control_tx,
+        p_tcp.control_rx,
+    )
+    .unwrap()
+    .with_phase_observer(phase_tx.clone());
+    let decode = DecodeRunner::new(
+        d_model,
+        d_pool.clone(),
+        gpu_policy(),
+        Arc::new(MockAdapter),
+        hub.endpoint(),
+        DecodeRunnerConfig {
+            namespace: NS,
+            ..Default::default()
+        },
+        d_tcp.control_rx,
+        d_tcp.control_tx,
+        d_tcp.reply_tx,
+    )
+    .unwrap()
+    .with_phase_observer(phase_tx);
+
+    let p_handle = tokio::spawn(prefill.run(p_cancel.clone()));
+    let d_handle = tokio::spawn(decode.run(d_cancel.clone()));
+
+    let observer = Arc::new(PdTestObserver::default());
+    let forwarding = TcpPdForwarder::connect_pair(
+        DestinationId(1),
+        NS,
+        p_tcp.local_addr,
+        d_tcp.local_addr,
+        r_cancel.clone(),
+    )
+    .await
+    .unwrap();
+    let scheduler = Scheduler::with_routing(
+        r_cancel.clone(),
+        forwarding,
+        RoutingConfig {
+            namespace: NS,
+            ..Default::default()
+        },
+        RandomPrefixPolicy,
+        vec![observer.clone()],
+    )
+    .unwrap();
+
+    // Healthy request over real TCP control + Scheduler.
+    let mut req1 = SessionRequest::new(None, "a b".to_owned());
+    req1.sampling = Some(SamplingConfig {
+        max_new_tokens: Some(3),
+        ..Default::default()
+    });
+    let stream1 = Box::pin(scheduler.execute_stream(req1).unwrap());
+    let id1 = observer.last_request_id();
+    let ev1 = wait_phase(
+        &mut phase_rx,
+        |e| matches!(e, PdPhaseEvent::ExportSubmitted { request_id, .. } if *request_id == id1),
+    )
+    .await;
+    let PdPhaseEvent::ExportSubmitted { transfer: t1, .. } = ev1 else {
+        unreachable!()
+    };
+    hub.complete_all(t1).unwrap();
+    let out1 = collect_scheduler_stream(stream1, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(out1, "c d e");
+    assert_eq!(observer.generated_tokens(id1), 3);
+    wait_phase(
+        &mut phase_rx,
+        |e| matches!(e, PdPhaseEvent::SourceDrained { request_id, .. } if *request_id == id1),
+    )
+    .await;
+    assert_eq!(p_pool.usage(), (0, 0));
+    assert_eq!(d_pool.usage(), (0, 0));
+
+    // Mid-transfer Decode disconnect: submit req2, hold transfer, kill Decode side ->
+    // Router must fail req2 cleanly and Prefill must release slots once drained!
+    let mut req2 = SessionRequest::new(None, "c".to_owned());
+    req2.sampling = Some(SamplingConfig {
+        max_new_tokens: Some(3),
+        ..Default::default()
+    });
+    let stream2 = Box::pin(scheduler.execute_stream(req2).unwrap());
+    let id2 = observer.last_request_id();
+    let ev2 = wait_phase(
+        &mut phase_rx,
+        |e| matches!(e, PdPhaseEvent::ExportSubmitted { request_id, .. } if *request_id == id2),
+    )
+    .await;
+    let PdPhaseEvent::ExportSubmitted { transfer: t2, .. } = ev2 else {
+        unreachable!()
+    };
+    d_cancel.cancel();
+    let _ = d_handle.await;
+    d_tcp.task.abort();
+
+    // Router immediately observes Decode disconnect and fails req2.
+    assert!(
+        collect_scheduler_stream(stream2, Duration::from_secs(5))
+            .await
+            .is_err(),
+        "mid-transfer Decode disconnect must fail in-flight request"
+    );
+    // Drain aborted source transfer on P and cancel P cleanly; both pools must reach (0, 0).
+    let _ = hub.drain_source(t2);
+    p_cancel.cancel();
+    let _ = p_handle.await;
+    p_tcp.task.abort();
+    r_cancel.cancel();
+    scheduler.wait_stopped().await;
+    assert_eq!(p_pool.usage(), (0, 0));
+    assert_eq!(d_pool.usage(), (0, 0));
+}
+
+#[cfg(feature = "mooncake")]
+#[tokio::test]
+#[ignore = "requires QWEN35_TEST_MODEL pointing to tiny fixture and built Mooncake libtransfer_engine.so"]
+async fn qwen3_5_pd_mooncake_tcp_cross_layout_matrix_matches_unified() {
+    use crate::runner::{
+        model::{Qwen3_5ParallelConfig, Qwen3_5ParallelEngine, Qwen3_5ParallelStatePool},
+        transfer::{MooncakeConfig, MooncakeTransferBackend},
+    };
+    use std::path::PathBuf;
+
+    let _gpu = crate::runner::GPU_TEST_LOCK.lock().await;
+    let path = PathBuf::from(std::env::var("QWEN35_TEST_MODEL").expect("QWEN35_TEST_MODEL"));
+    let layout_1 = Qwen3_5ParallelConfig {
+        tp_size: 1,
+        attention_tp_size: 1,
+        ep_size: 1,
+    };
+    let layout_2 = Qwen3_5ParallelConfig {
+        tp_size: 2,
+        attention_tp_size: 2,
+        ep_size: 2,
+    };
+    let prompts = [("hello world", 4usize), ("rust inference", 3usize)];
+
+    // FP32 Unified baseline for exact cross-layout comparison.
+    let ref_model = Arc::new(
+        Qwen3_5ParallelEngine::<f32>::simulated(&path, 0, layout_1)
+            .await
+            .unwrap(),
+    );
+    let mut ref_cfg = ref_model.kv_pool_config(32).unwrap();
+    ref_cfg.max_rows = 4;
+    ref_cfg.num_slots = 64;
+    let ref_pool = Qwen3_5ParallelStatePool::new(&ref_model, ref_cfg)
+        .await
+        .unwrap();
+    let expected = run_unified_reference(ref_model, ref_pool, &prompts).await;
+
+    for (src_l, dst_l) in [(layout_1, layout_2), (layout_2, layout_1)] {
+        let pm = Arc::new(
+            Qwen3_5ParallelEngine::<f32>::simulated(&path, 0, src_l)
+                .await
+                .unwrap(),
+        );
+        let dm = Arc::new(
+            Qwen3_5ParallelEngine::<f32>::simulated(&path, 0, dst_l)
+                .await
+                .unwrap(),
+        );
+        let mut pc = pm.kv_pool_config(32).unwrap();
+        pc.max_rows = 4;
+        pc.num_slots = 64;
+        let mut dc = dm.kv_pool_config(32).unwrap();
+        dc.max_rows = 4;
+        dc.num_slots = 64;
+        let pp = Qwen3_5ParallelStatePool::new(&pm, pc).await.unwrap();
+        let dp = Qwen3_5ParallelStatePool::new(&dm, dc).await.unwrap();
+        let pp_init = pp.metrics();
+        let dp_init = dp.metrics();
+
+        let cancel = CancellationToken::new();
+        let d_info = PdPeerInfo {
+            tp_size: dst_l.tp_size,
+            attention_tp_size: dst_l.attention_tp_size,
+            ep_size: dst_l.ep_size,
+            dtype: "f32".into(),
+            namespace: NS,
+        };
+        let d_tcp = TcpDecodeServer::bind("127.0.0.1:0".parse().unwrap(), d_info, cancel.clone())
+            .await
+            .unwrap();
+        let p_info = PdPeerInfo {
+            tp_size: src_l.tp_size,
+            attention_tp_size: src_l.attention_tp_size,
+            ep_size: src_l.ep_size,
+            dtype: "f32".into(),
+            namespace: NS,
+        };
+        let p_tcp = TcpPrefillServer::bind_and_connect(
+            "127.0.0.1:0".parse().unwrap(),
+            d_tcp.local_addr,
+            p_info,
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+        let discovered_dst = Qwen3_5ParallelConfig {
+            tp_size: p_tcp.decode_peer.tp_size,
+            attention_tp_size: p_tcp.decode_peer.attention_tp_size,
+            ep_size: p_tcp.decode_peer.ep_size,
+        };
+        assert_eq!(
+            (
+                discovered_dst.tp_size,
+                discovered_dst.attention_tp_size,
+                discovered_dst.ep_size
+            ),
+            (dst_l.tp_size, dst_l.attention_tp_size, dst_l.ep_size)
+        );
+
+        let p_backend = MooncakeTransferBackend::new(MooncakeConfig::default()).unwrap();
+        let d_backend = MooncakeTransferBackend::new(MooncakeConfig::default()).unwrap();
+        let p_adapter = Arc::new(Qwen3_5ShardTransferAdapter::<f32>::new(
+            src_l,
+            discovered_dst,
+        ));
+        let d_adapter = Arc::new(Qwen3_5ShardTransferAdapter::<f32>::for_decode(dst_l));
+        let (phase_tx, mut phase_rx) = mpsc::unbounded_channel();
+
+        let prefill = PrefillRunner::new(
+            pm,
+            pp.clone(),
+            gpu_policy(),
+            p_adapter,
+            p_backend,
+            PrefillRunnerConfig {
+                namespace: NS,
+                ..Default::default()
+            },
+            p_tcp.command_rx,
+            p_tcp.reply_tx,
+            p_tcp.control_tx,
+            p_tcp.control_rx,
+        )
+        .unwrap()
+        .with_phase_observer(phase_tx.clone());
+        let decode = DecodeRunner::new(
+            dm,
+            dp.clone(),
+            gpu_policy(),
+            d_adapter,
+            d_backend,
+            DecodeRunnerConfig {
+                namespace: NS,
+                ..Default::default()
+            },
+            d_tcp.control_rx,
+            d_tcp.control_tx,
+            d_tcp.reply_tx,
+        )
+        .unwrap()
+        .with_phase_observer(phase_tx);
+
+        let ph = tokio::spawn(prefill.run(cancel.clone()));
+        let dh = tokio::spawn(decode.run(cancel.clone()));
+        let observer = Arc::new(PdTestObserver::default());
+        let forwarding = TcpPdForwarder::connect_pair(
+            DestinationId(1),
+            NS,
+            p_tcp.local_addr,
+            d_tcp.local_addr,
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+        let scheduler = Scheduler::with_routing(
+            cancel.clone(),
+            forwarding,
+            RoutingConfig {
+                namespace: NS,
+                ..Default::default()
+            },
+            RandomPrefixPolicy,
+            vec![observer.clone()],
+        )
+        .unwrap();
+
+        for (idx, &(prompt, max_new)) in prompts.iter().enumerate() {
+            let mut req = SessionRequest::new(None, prompt.to_owned());
+            req.sampling = Some(SamplingConfig {
+                max_new_tokens: Some(max_new),
+                ..Default::default()
+            });
+            let res = scheduler.execute(req).await.unwrap();
+            assert_eq!(
+                (res.output, observer.generated_tokens(res.request_id)),
+                expected[idx],
+                "Mooncake TCP cross-layout {:?}->{:?} mismatch on prompt {idx}",
+                src_l,
+                dst_l
+            );
+            wait_phase(&mut phase_rx, |e| {
+                matches!(e, PdPhaseEvent::SourceDrained { request_id, .. } if *request_id == res.request_id)
+            })
+            .await;
+        }
+        assert_eq!(pp.metrics(), pp_init);
+        assert_eq!(dp.metrics(), dp_init);
+
+        cancel.cancel();
+        scheduler.wait_stopped().await;
+        let _ = ph.await;
+        let _ = dh.await;
+        p_tcp.task.abort();
+        d_tcp.task.abort();
+    }
+}

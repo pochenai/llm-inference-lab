@@ -289,6 +289,11 @@ where
                 first_token,
                 sampling,
             } => {
+                // Ignore duplicate offers for an already-tracked transfer so we never
+                // overwrite active reservations or leak an in-flight import.
+                if pending.contains_key(&transfer) || installing.contains_key(&transfer) {
+                    return;
+                }
                 let res = (|| -> Result<_, EngineError> {
                     if namespace != self.config.namespace {
                         return Err(EngineError::InvalidInput(
@@ -366,9 +371,12 @@ where
                 }
             }
             PdControlToDecode::HandoffAbort { transfer, reason } => {
-                if let Some(entry) = pending.get_mut(&transfer) {
-                    entry.abort_reason = Some(reason);
-                }
+                let Some(entry) = pending.get_mut(&transfer) else {
+                    // Duplicate or stale abort for a transfer that is unknown, already
+                    // rejected, or already installed/completed.
+                    return;
+                };
+                entry.abort_reason = Some(reason);
                 self.transfer_rt.abort(transfer, TransferRole::Destination);
                 if let Some(res) = self
                     .transfer_rt

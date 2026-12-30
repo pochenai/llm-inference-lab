@@ -25,7 +25,7 @@ use crate::{
 /// Adapts `Qwen3_5ParallelEngine<T>` to `PrefillRunner` / `DecodeRunner` without
 /// dense canonical CPU aggregation.
 pub struct Qwen3_5ShardTransferAdapter<T: WeightElement + ElementType> {
-    source_layout: Qwen3_5ParallelConfig,
+    source_layout: Option<Qwen3_5ParallelConfig>,
     destination_layout: Qwen3_5ParallelConfig,
     _marker: PhantomData<fn() -> T>,
 }
@@ -46,10 +46,60 @@ impl<T: WeightElement + ElementType> Qwen3_5ShardTransferAdapter<T> {
         destination_layout: Qwen3_5ParallelConfig,
     ) -> Self {
         Self {
-            source_layout,
+            source_layout: Some(source_layout),
             destination_layout,
             _marker: PhantomData,
         }
+    }
+
+    /// Decode-side adapter that accepts any valid source layout targeting
+    /// `destination_layout` with matching dtype, schema version, and token count.
+    pub fn for_decode(destination_layout: Qwen3_5ParallelConfig) -> Self {
+        Self {
+            source_layout: None,
+            destination_layout,
+            _marker: PhantomData,
+        }
+    }
+
+    fn validate_manifest_layout(
+        &self,
+        destination_layout: Qwen3_5ParallelConfig,
+        manifest: &TransferManifest,
+        prompt_len: usize,
+    ) -> Result<(), EngineError> {
+        if manifest.schema_version != SHARD_TRANSFER_SCHEMA_VERSION {
+            return Err(EngineError::InvalidInput(format!(
+                "unsupported Qwen3.5 shard transfer schema version {}",
+                manifest.schema_version
+            )));
+        }
+        if let Some(src) = self.source_layout {
+            let expected_tag = shard_layout_tag::<T>(src, destination_layout, prompt_len);
+            if manifest.layout_tag != expected_tag {
+                return Err(EngineError::InvalidInput(format!(
+                    "manifest layout tag '{}' differs from expected '{expected_tag}'",
+                    manifest.layout_tag
+                )));
+            }
+        } else {
+            let prefix = format!("qwen3_5:{}:", T::DTYPE);
+            let suffix = format!(
+                "->{}x{}x{}:tokens={}",
+                destination_layout.tp_size,
+                destination_layout.attention_tp_size,
+                destination_layout.ep_size,
+                prompt_len
+            );
+            if !manifest.layout_tag.starts_with(&prefix) || !manifest.layout_tag.ends_with(&suffix)
+            {
+                return Err(EngineError::InvalidInput(format!(
+                    "manifest layout tag '{}' incompatible with decode target '{prefix}*{suffix}'",
+                    manifest.layout_tag
+                )));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -99,20 +149,7 @@ impl<T: WeightElement + ElementType>
         manifest: &TransferManifest,
         prompt_len: usize,
     ) -> Result<LocalRegions, EngineError> {
-        if manifest.schema_version != SHARD_TRANSFER_SCHEMA_VERSION {
-            return Err(EngineError::InvalidInput(format!(
-                "unsupported Qwen3.5 shard transfer schema version {}",
-                manifest.schema_version
-            )));
-        }
-        let expected_tag =
-            shard_layout_tag::<T>(self.source_layout, model.parallel_config(), prompt_len);
-        if manifest.layout_tag != expected_tag {
-            return Err(EngineError::InvalidInput(format!(
-                "manifest layout tag '{}' differs from expected '{expected_tag}'",
-                manifest.layout_tag
-            )));
-        }
+        self.validate_manifest_layout(model.parallel_config(), manifest, prompt_len)?;
         model
             .allocate_pooled_receive_buffers(prompt_len, None)
             .map_err(|e| EngineError::InvalidInput(e.to_string()))
@@ -127,17 +164,7 @@ impl<T: WeightElement + ElementType>
         prompt_tokens: Vec<u32>,
         _namespace: CacheNamespace,
     ) -> Result<KVContext<Qwen3_5ParallelStatePool<T>>, EngineError> {
-        let expected_tag = shard_layout_tag::<T>(
-            self.source_layout,
-            model.parallel_config(),
-            prompt_tokens.len(),
-        );
-        if manifest.layout_tag != expected_tag {
-            return Err(EngineError::InvalidInput(format!(
-                "manifest layout tag '{}' differs from expected '{expected_tag}'",
-                manifest.layout_tag
-            )));
-        }
+        self.validate_manifest_layout(model.parallel_config(), &manifest, prompt_tokens.len())?;
         model
             .import_pooled_shard_buffers(&regions, &prompt_tokens, pool)
             .await
