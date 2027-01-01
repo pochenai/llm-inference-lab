@@ -49,12 +49,12 @@ GPUs. Multi-GPU and PD experiments require the corresponding GPU allocation.
 | 13 | [Official Qwen3.5-35B-A3B-FP8 execution](rust/docs/w13.md) | ✅ Done; 33.26 GiB single-GPU / 18.50 GiB/GPU TP=2 EP=2, `1x128` dynamic act quant, MTP contract, CUDA Graph, PyTorch 2.8 FP8 (`cos=0.9990`) & W10 BF16 parity validated; decode GEMV follow-up 3.1× (`8.5 ms/tok` single-GPU Graph) |
 | 14 | [Speculative decoding (built-in MTP)](rust/docs/w14.md) | ✅ Done; built-in 1-layer Qwen3.5 MTP (`K=3` default aligned with SGLang), non-destructive GDN intermediate snapshots + O(1) KV rollback, corrected rejection sampling, packed multi-request `B>1` + grouped MoE + `PackedGraph`; `B=1` `1.57×–1.72×` on code (`4.56 ms/tok`), honest low-accept regression (`0.85×` at `K=4`), `B=4` `648.9 tok/s` (`K=3` Graph, exceeding SGLang `644.9 tok/s`) & `409.1 tok/s` (`K=0` Graph) on RTX 6000D |
 | 15 | [End-to-end load validation and integrated acceptance](rust/docs/w15.md) | ✅ Done; bounded admission (`Overloaded`), per-request cancellation (`CancelRequest`), non-blocking stream backpressure, `LeastLoadedPolicy` vs `CacheLoadAwarePolicy`, sustained Poisson mixed-arrival & cache-pressure benchmarks (`Qwen3.5-35B-A3B` & 2-replica `Qwen2.5-0.5B`), equal-resource 2×Unified vs 1P+1D Mooncake TCP control, mid-flight destination failure, single-request trace, ablation matrix & zero-leak invariants |
-| 16 | [Local HTTP/SSE API and Codex integration](roadmap.md#w16-local-httpsse-api-and-codex-integration) | ⬜ Planned; minimal Responses API compatibility, streaming tool calls, disconnect cleanup and localhost Codex provider validation |
+| 16 | [Local HTTP/SSE API and Codex integration](rust/docs/w16.md) | ✅ Done; `rust/server` Responses API subset over the unchanged engine (127.0.0.1, SSE), Qwen3.5 ChatML/XML tool adaptation, disconnect cancellation with zero-leak cleanup, direct-vs-HTTP parity (+2.6 ms TTFT overhead), and two real codex-cli 0.177.3 read/edit/test tool loops |
 
-The remaining main track builds on the completed modern BF16 text engine with its official FP8 path
+The main track (W1–W16) is complete: the modern BF16 text engine with its official FP8 path
 (W13), parallel execution/PD, speculation, loaded serving validation (W15),
 and a local HTTP/SSE API exercised through Codex (W16).
-Keep Qwen2.5-0.5B as a regression baseline; target the BF16 text path of
+Qwen2.5-0.5B remains the regression baseline; the primary target is the BF16 text path of
 Qwen3.5-35B-A3B, including its MoE and later MTP,
 rather than adding many model families or the vision encoder.
 [Scope and acceptance boundaries](roadmap.md#scope-complete-mechanisms-one-representative-implementation)
@@ -69,7 +69,7 @@ W13 adds the official FP8 checkpoint
 against this baseline; INT4/AWQ/GGUF support is optional. FP8 alone does not make the
 35B model fit a 24 GiB GPU.
 
-## Current baseline and next experiment
+## Current baseline
 
 - W15 is complete on `1 × RTX 6000D` (`83.6 GiB`): closed concrete serving
   boundaries in `Scheduler` / `ModelRunner` (`max_in_flight_requests` admission
@@ -82,8 +82,14 @@ against this baseline; INT4/AWQ/GGUF support is optional. FP8 alone does not mak
   trace with K=3 MTP exact parity) with zero KV/accounting leaks, and published
   the integrated report in [w15.md](rust/docs/w15.md) (including honest dynamic-shape
   cuTile JIT tail-latency limits).
-  Next milestone: **W16 — Local HTTP/SSE API and Codex integration**
-  (`POST /v1/responses` SSE adapter on `127.0.0.1` + local Codex CLI validation).
+- W16 is complete: the new [`rust/server`](rust/server/README.md) crate exposes the
+  unchanged engine through a localhost `POST /v1/responses` SSE adapter (explicit
+  codex-cli 0.177.3 subset, Qwen3.5 ChatML/XML tool adaptation, bounded buffering,
+  disconnect cancellation with zero-leak cleanup). Matched direct-vs-HTTP request:
+  greedy text exact match, +2.6 ms TTFT / +14.8 ms total adapter overhead, ~22 ms
+  cancel cleanup. Two real Codex read/edit/test tool loops (5 + 7 request rounds,
+  4 + 6 tool executions) passed on a disposable repo; see [w16.md](rust/docs/w16.md).
+  The main roadmap track (W1–W16) is complete.
 - W14 is complete on single RTX 6000D (83.6 GiB): built-in 1-layer MTP greedy
   speculative decoding for `Qwen3.5-35B-A3B` BF16 (sharing `LinearWeight<T>`
   for FP8 compatibility, default `K = 3` draft steps aligned with SGLang NEXTN)

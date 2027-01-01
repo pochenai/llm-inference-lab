@@ -313,8 +313,8 @@ GPUs. Multi-GPU and PD experiments require the corresponding GPU allocation.
 | W12 | PD disaggregation and whole-state handoff | Done; direct shard copy plan, pre-registered `HostStagingPool`, GPUDirect-ready `TransferBackend` + Mooncake TCP, Runner P/D roles, failure/disconnect tests, and physical 2-GPU 1P1D vs colocated controls validated |
 | W13 | Official Qwen3.5-35B-A3B-FP8 execution | Done; block-scaled `u8` FP8 storage (33.26 GiB single-GPU / 18.50 GiB/GPU TP=2 EP=2), dynamic `1x128` act quant, MTP contract, CUDA Graph, PyTorch 2.8 FP8 (`cos=0.9990`) & W10 BF16 parity validated; decode GEMV follow-up 3.1× (`8.5 ms/tok` single-GPU Graph, [w13.md §6](rust/docs/w13.md)) |
 | W14 | Speculative decoding | Done; built-in 1-layer Qwen3.5 MTP (`K=3` default aligned with SGLang NEXTN), non-destructive GDN intermediate snapshots + O(1) KV rollback, corrected rejection sampling tests; 1.57×–1.72× code / 1.57× prose / honest low-accept `0.85×` at `K=4` / `B=4` `2.05×` on RTX 6000D ([w14.md](rust/docs/w14.md)) |
-| W15 | End-to-end load validation and integrated acceptance | Planned; mixed arrivals, resource cleanup, routing/SLO evaluation, small ablations and one reproducible report |
-| W16 | Local HTTP/SSE API and Codex integration | Planned; minimal Responses API compatibility, streaming tool calls, disconnect cleanup and localhost Codex provider validation |
+| W15 | End-to-end load validation and integrated acceptance | Done; mixed arrivals, resource cleanup, routing/SLO evaluation, small ablations and one reproducible report ([w15.md](rust/docs/w15.md)) |
+| W16 | Local HTTP/SSE API and Codex integration | Done; `rust/server` Responses subset over the unchanged engine, streaming XML tool calls, disconnect cancellation with zero-leak cleanup, and two real codex-cli 0.177.3 read/edit/test tool loops on localhost ([w16.md](rust/docs/w16.md)) |
 
 Current checkpoint: the Qwen FP32/BF16 engine supports packed ragged batches,
 continuous batching, chunked prefill, submission-first overlap and optional decode
@@ -1286,35 +1286,56 @@ and an explicit per-request cancellation path. A slow or disconnected consumer
 must not cause unbounded queue growth or block unrelated requests. Dropping a
 transport must trigger cancellation while retaining resources until GPU work drains.
 
-**Acceptance**
+**Acceptance** (completed 2027-01-01; see [rust/docs/w16.md](rust/docs/w16.md))
 
-- [ ] Keep engine output types and execution paths independent of HTTP, SSE and
+- [x] Keep engine output types and execution paths independent of HTTP, SSE and
   WebSocket framing. Exercise the shared API event mapping with an in-memory
   consumer; require no model/scheduler changes to replace the SSE writer. A
   WebSocket implementation is not required for this check.
-- [ ] Pin the Codex CLI version and document the actual request fields, tool types
+  (`rust/server` `events.rs` transport-independent `ResponseEmitter`;
+  `FakeBackend` in-memory + real-SSE integration tests; `rust/engine` unchanged.)
+- [x] Pin the Codex CLI version and document the actual request fields, tool types
   and response events needed for the chosen workflow. Implement that explicit
   subset; reject unsupported options rather than silently claiming compatibility.
   A Chat Completions endpoint alone does not satisfy this integration.
-- [ ] Adapt instructions, message history, tool definitions and tool results to
+  (codex-cli 0.177.3 requests captured via `tools/capture_codex.py`;
+  `protocol.rs` allow-list with named 400/404/429 rejection; subset documented
+  in w16.md §2.)
+- [x] Adapt instructions, message history, tool definitions and tool results to
   the model's chat template. Parse generated tool calls into the required protocol
   items, preserving call IDs and continuation semantics across requests. Start
   with full-history requests; document any client-required response-state support.
-- [ ] Emit correctly framed SSE text/tool-call deltas, item completion and response
+  (`template.rs` Qwen3.5 ChatML + XML tool format; `toolparse.rs` incremental
+  parser; stateless `store: false` full-history continuation verified with the
+  real client; no response-state storage required.)
+- [x] Emit correctly framed SSE text/tool-call deltas, item completion and response
   completion/failure events. Validate event ordering and parsing when network
   reads split an event or combine several events. Do not report a failed or
   cancelled generation as successful completion.
-- [ ] Bound request/header sizes, input/output token budgets, concurrent requests
+  (exact event-order assertions; every single split point + 1/7/64-byte chunking
+  parse identically; engine failure → `response.failed`, budget truncation →
+  `response.incomplete`, never `response.completed`.)
+- [x] Bound request/header sizes, input/output token budgets, concurrent requests
   and outbound buffering. Test malformed input, unsupported routes/methods, slow
   consumers and disconnect cancellation; propagate cancellation into Runner and
   verify that request/KV/workspace resources are released after in-flight work drains.
-- [ ] Configure the local Codex provider and run a small disposable-repository task
+  (4 MiB body limit → 413, hyper header defaults, prompt+output capacity → 400,
+  admission cap → 429, bounded pump buffer; slow-consumer and disconnect tests
+  cancel via `Scheduler::cancel_request`; live shutdown
+  `in_flight_after = 0, kv_assigned_after = 0`.)
+- [x] Configure the local Codex provider and run a small disposable-repository task
   through a real read/edit/test tool loop. Record the client configuration without
   secrets, commands, model revision and results; distinguish API compatibility
   failures from model tool-use failures. No tool calls are fabricated by the adapter.
-- [ ] Compare direct Runner and HTTP/SSE execution for a matched text-only request,
+  (two codex exec runs on a disposable repo: 5 + 7 request rounds, 4 + 6 real
+  `exec_command` executions, seeded bugs fixed and new tests added, all green;
+  config, commands, model revision and session rollouts archived in w16.md §5.)
+- [x] Compare direct Runner and HTTP/SSE execution for a matched text-only request,
   reporting TTFT, total latency and cancellation cleanup. Extend W15 evidence with
   this adapter check instead of creating another load-test framework.
+  (`tests/live_compare.rs`: TTFT 35.34 → 37.95 ms, total 503.90 → 518.71 ms,
+  cancel/disconnect cleanup 20.85 / 21.72 ms, greedy text exact match, zero leak;
+  `artifacts/w16-compare-20270101.jsonl`.)
 
 WebSocket transport, public-network hosting/authentication, browser UI, full
 OpenAI API coverage and hosted tools are outside this unit. Additional endpoints
@@ -1325,9 +1346,9 @@ References: [Responses SSE streaming](https://developers.openai.com/api/docs/gui
 [tool calling](https://developers.openai.com/api/docs/guides/function-calling),
 and [Codex provider configuration](https://developers.openai.com/codex/config-advanced/).
 
-The main track is complete when W15 engine-level acceptance and W16 local client
-integration are validated. No extra model family, record-breaking benchmark or
-production platform is needed.
+The main track is complete: W15 engine-level acceptance and W16 local client
+integration are both validated (2027-01-01). No extra model family,
+record-breaking benchmark or production platform is needed.
 
 ## Future plans
 

@@ -255,3 +255,7 @@ rust/profiling/qwen3_5/**/*.env
 rust/profiling/qwen3_5/**/.env.*
 rust/profiling/qwen3_5/**/*.env.*
 !rust/profiling/qwen3_5/**/.env.example
+
+# Codex CODEX_HOME runtime state (sessions, logs, caches); keep the config.
+rust/server/codex/*
+!rust/server/codex/config.toml

@@ -1,0 +1,38 @@
+[package]
+name = "server"
+description = "W16 local HTTP/SSE Responses API adapter over the engine Runner, validated with Codex CLI."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+engine = { path = "../engine" }
+tokenizers = { version = "0.23.2", default-features = false, features = [
+    "onig",
+] }
+cutile.workspace = true
+cuda-async.workspace = true
+tokio.workspace = true
+tokio-util = { version = "0.7", features = ["rt"] }
+futures = "0.3"
+axum = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = [
+    "fmt",
+    "env-filter",
+] }
+
+[dev-dependencies]
+reqwest = { version = "0.12", default-features = false, features = [
+    "json",
+    "stream",
+] }
+tempfile = "3"

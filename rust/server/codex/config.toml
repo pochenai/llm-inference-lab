@@ -1,0 +1,50 @@
+# Codex CLI provider configuration for the local W16 server.
+# Pinned client: codex-cli 0.177.3. No secrets; the local server has no auth.
+#
+# This directory doubles as CODEX_HOME. From the repository root, with the
+# server running on 127.0.0.1:8000:
+#
+#   CODEX_HOME="$PWD/rust/server/codex" codex            # interactive TUI
+#   CODEX_HOME="$PWD/rust/server/codex" codex exec --skip-git-repo-check "..."
+#
+# Codex writes runtime state (sessions/, log/, ...) next to this file; those
+# paths are gitignored. Keep this directory outside /tmp (a CODEX_HOME under
+# the system temp dir triggers a helper-binary warning).
+#
+# Sandbox/approval are set here so no CLI flags are needed. danger-full-access
+# is required in this container (bubblewrap cannot create user namespaces) and
+# suits disposable local repos; on a normal host you may prefer
+# sandbox_mode = "workspace-write" and a stricter approval_policy.
+
+model = "qwen3.5-35b-a3b"
+model_provider = "local"
+web_search = "disabled"
+sandbox_mode = "danger-full-access"
+approval_policy = "never"
+
+[model_providers.local]
+name = "local engine"
+base_url = "http://127.0.0.1:8000/v1"
+wire_api = "responses"
+supports_websockets = false
+requires_openai_auth = false
+
+# Keep the tool set inside the documented Responses subset: only `function`
+# tools plus the `message_user` namespace of functions. These switches remove
+# web_search / goals / view_image / subagent tools from client requests.
+[agents]
+enabled = false
+
+[features]
+goals = false
+view_image = false
+defer_async_user_messaging = false
+
+[tui]
+screen_reader_detection_done = true
+
+[tui.model_availability_nux]
+"gpt-6.1-sol" = 2
+
+[projects."/root/autodl-tmp/now/llm-inference-lab"]
+trust_level = "trusted"

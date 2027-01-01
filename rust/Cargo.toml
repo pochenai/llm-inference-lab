@@ -1,7 +1,7 @@
 
 [workspace]
 resolver = "2"
-members = ["cutile-tutorials", "engine"]
+members = ["cutile-tutorials", "engine", "server"]
 
 
 [workspace.package]
