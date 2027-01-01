@@ -89,6 +89,9 @@ against this baseline; INT4/AWQ/GGUF support is optional. FP8 alone does not mak
   greedy text exact match, +2.6 ms TTFT / +14.8 ms total adapter overhead, ~22 ms
   cancel cleanup. Two real Codex read/edit/test tool loops (5 + 7 request rounds,
   4 + 6 tool executions) passed on a disposable repo; see [w16.md](rust/docs/w16.md).
+  Follow-ups landed: MTP speculative decoding wired into continuous-batching
+  serving (`--mtp-draft-steps`, live 35B 2.03× speedup, greedy token-exact) and
+  multi-GPU TP/EP serving (`--tp-size/--ep-size/--devices`, NCCL or `--simulate`).
   The main roadmap track (W1–W16) is complete.
 - W14 is complete on single RTX 6000D (83.6 GiB): built-in 1-layer MTP greedy
   speculative decoding for `Qwen3.5-35B-A3B` BF16 (sharing `LinearWeight<T>`

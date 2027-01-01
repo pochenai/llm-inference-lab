@@ -44,7 +44,29 @@ curl -N http://127.0.0.1:8000/v1/responses -H 'content-type: application/json' \
 
 # Codex acceptance (disposable repo, real read/edit/test tool loop)
 bash rust/server/tools/run_codex_check.sh
+
+# MTP speculative serving (single GPU; K draft steps per round, verify K+1).
+# Admission reserves K extra KV positions; greedy output stays token-exact.
+CUDA_ASYNC_SPIN_BUDGET_US=25000 rust/target/release/server \
+  --model-dir /root/autodl-tmp/now/models/Qwen3.5-35B-A3B \
+  --port 8000 --max-seq-len 32768 --max-rows 2 --max-in-flight 2 \
+  --cuda-graph --mtp-draft-steps 3
+
+# Multi-GPU serving: one process drives all TP/EP ranks.
+# Physical NCCL (e.g. 2x RTX 4090 48 GiB, BF16 ~34 GiB/GPU with EP=2):
+cargo build --release --manifest-path rust/Cargo.toml -p server --features nccl
+CUDA_ASYNC_SPIN_BUDGET_US=25000 rust/target/release/server \
+  --model-dir /root/autodl-tmp/now/models/Qwen3.5-35B-A3B \
+  --port 8000 --tp-size 2 --attention-tp-size 2 --ep-size 2 --devices 0,1 \
+  --max-seq-len 16384 --max-rows 2 --max-in-flight 2
+# Single-GPU logical-rank simulation (validates partitioning, not NCCL):
+rust/target/release/server --model-dir ... --tp-size 2 --ep-size 2 --simulate
 ```
+
+Parallel-path limits (engine): no CUDA Graphs, no MTP speculation, no prefix
+cache; `--attention-tp-size` defaults to `--tp-size`; `tp_size` must be
+divisible by both attention TP and EP widths. TP changes FP reduction order,
+so greedy text can differ from single GPU on arbitrary prefixes.
 
 ## Codex configuration
 

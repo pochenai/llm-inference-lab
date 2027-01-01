@@ -36,6 +36,8 @@ pub struct ServerConfig {
     pub max_body_bytes: usize,
     /// Bounded adapter-side event buffer per request.
     pub stream_buffer: usize,
+    /// Extra KV positions reserved per request for speculative verify (K).
+    pub spec_headroom: usize,
 }
 
 impl Default for ServerConfig {
@@ -46,6 +48,7 @@ impl Default for ServerConfig {
             max_seq_len: 16384,
             max_body_bytes: 4 * 1024 * 1024,
             stream_buffer: 256,
+            spec_headroom: 0,
         }
     }
 }
@@ -141,9 +144,10 @@ async fn responses(State(state): State<AppState>, request: axum::extract::Reques
         Ok(count) => count,
         Err(error) => return error_response(error),
     };
-    if prompt_tokens + max_new_tokens > state.config.max_seq_len {
+    if prompt_tokens + max_new_tokens + state.config.spec_headroom > state.config.max_seq_len {
         return error_response(ApiError::invalid(format!(
-            "prompt ({prompt_tokens} tokens) + max_output_tokens ({max_new_tokens}) exceeds the {max_seq_len}-token context capacity",
+            "prompt ({prompt_tokens} tokens) + max_output_tokens ({max_new_tokens}) + speculative headroom ({headroom}) exceeds the {max_seq_len}-token context capacity",
+            headroom = state.config.spec_headroom,
             max_seq_len = state.config.max_seq_len
         )));
     }

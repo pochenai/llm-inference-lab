@@ -9,6 +9,10 @@ authors.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+# Physical multi-GPU (NCCL) serving; single-GPU simulation needs no feature.
+nccl = ["engine/nccl"]
+
 [dependencies]
 engine = { path = "../engine" }
 tokenizers = { version = "0.23.2", default-features = false, features = [

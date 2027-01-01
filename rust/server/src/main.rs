@@ -9,7 +9,6 @@ use clap::Parser;
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
-use engine::runner::kv_pool::KVPool;
 use server::backend::GenerationBackend;
 use server::http::{serve, ServerConfig};
 use server::setup::{build_qwen35, EngineOptions};
@@ -54,6 +53,27 @@ struct Cli {
     stream_buffer: usize,
     #[arg(long, default_value_t = false)]
     cuda_graph: bool,
+    /// MTP draft steps K per speculative round (0 = plain greedy serving).
+    /// Requires MTP weights in the checkpoint; admission reserves K extra KV
+    /// positions per request. Single-GPU path only.
+    #[arg(long, default_value_t = 0)]
+    mtp_draft_steps: usize,
+    /// Total stage TP rank count (>1 enables the parallel path).
+    #[arg(long, default_value_t = 1)]
+    tp_size: usize,
+    /// Attention TP width (defaults to --tp-size).
+    #[arg(long, default_value_t = 0)]
+    attention_tp_size: usize,
+    /// Expert parallel width (divides the stage width).
+    #[arg(long, default_value_t = 1)]
+    ep_size: usize,
+    /// Comma-separated CUDA device ordinals, one per physical rank.
+    #[arg(long, default_value = "0", value_delimiter = ',')]
+    devices: Vec<usize>,
+    /// Single-GPU logical-rank simulation (host reduction; validates
+    /// partitioning, not NCCL or multi-GPU performance).
+    #[arg(long, default_value_t = false)]
+    simulate: bool,
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
@@ -62,6 +82,26 @@ async fn main() -> Result<()> {
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
         .init();
     let cli = Cli::parse();
+
+    let parallel = cli.tp_size > 1 || cli.simulate;
+    if cli.devices.is_empty() {
+        anyhow::bail!("--devices must list at least one CUDA ordinal");
+    }
+    if parallel {
+        if cli.mtp_draft_steps > 0 {
+            anyhow::bail!("MTP speculative serving is not implemented on the parallel path");
+        }
+        if cli.cuda_graph {
+            anyhow::bail!("CUDA Graph replay is not implemented on the parallel path");
+        }
+        if !cli.simulate && cli.devices.len() != cli.tp_size {
+            anyhow::bail!(
+                "physical NCCL needs one device per rank: --devices has {} entries, --tp-size is {}",
+                cli.devices.len(),
+                cli.tp_size
+            );
+        }
+    }
 
     let handle = build_qwen35(EngineOptions {
         model_dir: cli.model_dir,
@@ -72,6 +112,12 @@ async fn main() -> Result<()> {
         chunk_budget: cli.chunk_budget,
         max_stream_buffer: cli.max_stream_buffer,
         cuda_graph: cli.cuda_graph,
+        mtp_draft_steps: cli.mtp_draft_steps,
+        tp_size: cli.tp_size,
+        attention_tp_size: cli.attention_tp_size,
+        ep_size: cli.ep_size,
+        devices: cli.devices,
+        simulate: cli.simulate,
     })
     .await?;
 
@@ -81,6 +127,7 @@ async fn main() -> Result<()> {
         max_seq_len: cli.max_seq_len,
         max_body_bytes: cli.max_body_bytes,
         stream_buffer: cli.stream_buffer,
+        spec_headroom: cli.mtp_draft_steps,
     };
 
     let shutdown = CancellationToken::new();
@@ -95,7 +142,7 @@ async fn main() -> Result<()> {
     serve(handle.backend.clone(), config, cli.port, shutdown.clone()).await?;
 
     let in_flight = handle.backend.in_flight();
-    let kv_after = handle.pool.metrics().layers.assigned_bytes;
+    let kv_after = handle.pool_metrics().layers.assigned_bytes;
     handle.shutdown().await?;
     tracing::info!(
         in_flight_after = in_flight,
