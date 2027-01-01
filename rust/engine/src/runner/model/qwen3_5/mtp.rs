@@ -147,6 +147,16 @@ impl<T: DType + DeviceCopy + ElementType> MtpState<T> {
         self.ready_len = new_len;
         Ok(())
     }
+
+    pub(super) unsafe fn kv_ptrs(&mut self, exec: &ExecutionContext) -> Result<(u64, u64)> {
+        let k_ptr = retained_pointer(&mut self.k, exec)?.cu_deviceptr();
+        let v_ptr = retained_pointer(&mut self.v, exec)?.cu_deviceptr();
+        ensure!(
+            k_ptr % 16 == 0 && v_ptr % 16 == 0,
+            "MTP KV pointers must be 16-byte aligned"
+        );
+        Ok((k_ptr, v_ptr))
+    }
 }
 
 /// Escaped GPU outputs from one MTP forward (draft-extend or 1-step draft decode).
@@ -266,6 +276,175 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
         let normed = super::engine::normalize(
             scratch,
             &*last,
+            mtp.norm.clone(),
+            c.rms_norm_eps,
+            exec,
+        )?;
+        let (logits, token) = self.lm_head_and_argmax(scratch, &*normed, exec)?;
+        Ok(MtpStepOutput {
+            hidden: normed.escape(),
+            logits,
+            token,
+        })
+    }
+
+    /// Execute one packed multi-request MTP forward over ragged `total_rows` tokens
+    /// across `batch_size` requests (both packed `draft_extend` and packed `draft_decode`).
+    ///
+    /// Returns `(out_hidden[B, H], logits[B, V], tokens[B])` gathered at `last_row_indices`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn compute_mtp_packed(
+        &self,
+        ids: &Tensor<u32>,
+        hidden: &Tensor<T>,
+        hidden_row_indices: Option<&[i32]>,
+        mtp_states: &mut [&mut MtpState<T>],
+        row_req: &[i32],
+        row_positions: &[i32],
+        last_row_indices: &[i32],
+        scratch: &mut Scratch<T>,
+        exec: &ExecutionContext,
+    ) -> Result<MtpStepOutput<T>> {
+        let mtp = self
+            .mtp
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("MTP weights are not loaded"))?;
+        let _range = ScopedRange::new(c"qwen3_5.mtp.compute_packed");
+        scratch.retain(exec)?;
+        scratch.reset();
+
+        let c = &self.local_config.text_config;
+        let h = c.hidden_size;
+        let rows = ids.shape()[0] as usize;
+        let b = mtp_states.len();
+        ensure!(
+            b > 0
+                && row_req.len() == rows
+                && row_positions.len() == rows
+                && last_row_indices.len() == b
+                && hidden.shape()[1] == h as i32
+                && match hidden_row_indices {
+                    Some(idx) => idx.len() == rows,
+                    None => hidden.shape()[0] == rows as i32,
+                },
+            "packed MTP metadata shape mismatch"
+        );
+
+        let mut kv_ptrs = Vec::with_capacity(b * 2);
+        for (req_idx, st) in mtp_states.iter_mut().enumerate() {
+            let max_pos = row_req
+                .iter()
+                .zip(row_positions.iter())
+                .filter(|(&r, _)| r as usize == req_idx)
+                .map(|(_, &p)| p as usize)
+                .max()
+                .unwrap_or(0);
+            ensure!(
+                max_pos < st.max_seq_len(),
+                "packed MTP KV capacity exceeded for req {req_idx}: {max_pos} >= {}",
+                st.max_seq_len()
+            );
+            let (kp, vp) = st.kv_ptrs(exec)?;
+            kv_ptrs.push(kp);
+            kv_ptrs.push(vp);
+        }
+        let mtp_kv_ptrs = self.u64_uploads.upload_iter(kv_ptrs, exec)?;
+        let row_req_t = self
+            .i32_uploads
+            .upload_iter(row_req.iter().copied(), exec)?;
+        let row_pos_t = self
+            .i32_uploads
+            .upload_iter(row_positions.iter().copied(), exec)?;
+        let last_idx_t = self
+            .i32_uploads
+            .upload_iter(last_row_indices.iter().copied(), exec)?;
+
+        let mut x = scratch.activation(&[rows, h], exec)?;
+        let mut residual = scratch.activation(&[rows, h], exec)?;
+
+        scratch.layer(false);
+        {
+            let _emb = ScopedRange::new(c"qwen3_5.mtp.embedding");
+            let mut emb = scratch.activation(&[rows, h], exec)?;
+            shared::embedding(
+                (&mut emb).partition([1, SHARED_POINTWISE_COLUMNS]),
+                ids,
+                self.embedding.clone(),
+            )
+            .generics(vec![T::DTYPE.to_string()])
+            .execute(exec)?;
+
+            let e_norm = super::engine::normalize(
+                scratch,
+                &*emb,
+                mtp.pre_fc_norm_embedding.clone(),
+                c.rms_norm_eps,
+                exec,
+            )?;
+            let gathered_hidden = if let Some(src_rows) = hidden_row_indices {
+                let src_idx_t = self.i32_uploads.upload_iter(src_rows.iter().copied(), exec)?;
+                let mut gathered = scratch.activation(&[rows, h], exec)?;
+                kernels::gather_rows(
+                    (&mut gathered).partition([1, POINTWISE_COLUMNS]),
+                    hidden,
+                    &*src_idx_t,
+                )
+                .generics(vec![T::DTYPE.to_string()])
+                .execute(exec)?;
+                Some(gathered)
+            } else {
+                None
+            };
+            let hidden_in: &Tensor<T> = gathered_hidden.as_deref().unwrap_or(hidden);
+            let h_norm = super::engine::normalize(
+                scratch,
+                hidden_in,
+                mtp.pre_fc_norm_hidden.clone(),
+                c.rms_norm_eps,
+                exec,
+            )?;
+            let mut cat = scratch.activation(&[rows, 2 * h], exec)?;
+            {
+                let out = retained_pointer(&mut cat, exec)?;
+                kernels::concat_2h(out, &*e_norm, &*h_norm)
+                    .generics(vec![T::DTYPE.to_string(), h.to_string()])
+                    .grid((rows as u32, (h / POINTWISE_COLUMNS) as u32, 1))
+                    .execute(exec)?;
+            }
+            let projected = super::engine::linear(scratch, &*cat, mtp.fc.clone(), exec)?;
+            cutile::cuda_core::memcpy_dtod_async::<T>(
+                x.device_pointer().cu_deviceptr(),
+                projected.device_pointer().cu_deviceptr(),
+                x.size(),
+                exec.get_cuda_stream(),
+            )?;
+        }
+
+        scratch.layer(true);
+        self.run_packed_mtp_attention_moe_layer(
+            scratch,
+            &mut x,
+            &mut residual,
+            &mtp.layer,
+            &mtp_kv_ptrs,
+            &row_req_t,
+            &row_pos_t,
+            exec,
+        )?;
+
+        let _head = ScopedRange::new(c"qwen3_5.mtp.head");
+        scratch.head();
+        let mut gathered = scratch.activation(&[b, h], exec)?;
+        kernels::gather_rows(
+            (&mut gathered).partition([1, POINTWISE_COLUMNS]),
+            &*x,
+            &*last_idx_t,
+        )
+        .generics(vec![T::DTYPE.to_string()])
+        .execute(exec)?;
+        let normed = super::engine::normalize(
+            scratch,
+            &*gathered,
             mtp.norm.clone(),
             c.rms_norm_eps,
             exec,

@@ -29,7 +29,7 @@ use crate::profiling::ScopedRange;
 use super::{
     config::{Qwen3_5LayerType, Qwen3_5TextConfig},
     constants::*,
-    engine::{validate_prediction, HeadMode},
+    engine::{validate_checked_token, HeadMode},
     graph::Execution,
     mtp::MtpState,
     state::{retained_pointer, LayerState, Qwen3_5Context},
@@ -135,6 +135,14 @@ impl SpeculativeStats {
     }
 }
 
+/// One request participating in a packed multi-request speculative batch.
+pub struct SpeculativeRequest<'a, T: WeightElement + ElementType = bf16> {
+    pub kv: &'a mut KVContext<Qwen3_5StatePool<T>>,
+    pub session: &'a mut SpeculativeSession<T>,
+    pub history: &'a mut Vec<u32>,
+    pub max_new_tokens: usize,
+}
+
 /// Output of one greedy speculative generation call.
 #[derive(Clone, Debug)]
 pub struct SpeculativeOutput {
@@ -220,6 +228,23 @@ impl<T: DType + DeviceCopy + ElementType> GdnVerifySnapshots<T> {
         })
     }
 
+    pub(super) unsafe fn layer_ptrs_readonly(
+        &self,
+        delta_index: usize,
+        exec: &ExecutionContext,
+    ) -> Result<(u64, u64)> {
+        let layer = self
+            .layers
+            .get(delta_index)
+            .ok_or_else(|| anyhow::anyhow!("delta snapshot index {delta_index} out of bounds"))?;
+        exec.retain(layer.conv.into_shared_alias())?;
+        exec.retain(layer.recurrent.into_shared_alias())?;
+        Ok((
+            layer.conv.device_pointer().cu_deviceptr(),
+            layer.recurrent.device_pointer().cu_deviceptr(),
+        ))
+    }
+
     /// Commit step `accepted_step` (`0 <= accepted_step < steps`) into the live
     /// DeltaNet state of `context` via async D2D copies on `exec`'s stream.
     pub(super) unsafe fn commit_into(
@@ -301,22 +326,10 @@ impl<T: DType + DeviceCopy + ElementType> SpeculativeSession<T> {
     }
 }
 
-fn validate_row_predictions(
-    tokens: &[i32],
-    logits: &[f32],
-    vocab_size: usize,
-) -> Result<Vec<u32>> {
-    ensure!(
-        logits.len() == tokens.len() * vocab_size,
-        "logits length {} does not match {} x {}",
-        logits.len(),
-        tokens.len(),
-        vocab_size
-    );
+fn validate_checked_tokens(tokens: &[i32], vocab_size: usize) -> Result<Vec<u32>> {
     let mut out = Vec::with_capacity(tokens.len());
-    for (row, &tok) in tokens.iter().enumerate() {
-        let row_logits = &logits[row * vocab_size..(row + 1) * vocab_size];
-        out.push(validate_prediction(tok, row_logits)?);
+    for &tok in tokens {
+        out.push(validate_checked_token(tok, vocab_size)?);
     }
     Ok(out)
 }
@@ -472,7 +485,7 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
             session.mtp.ready_len()
         );
         let prefill_suffix = Arc::new(history[prompt_start..prompt_end].to_vec());
-        let (prefill_logits, prefill_token, prefill_hidden) = {
+        let (prefill_token, prefill_hidden) = {
             let mut input = ModelInput {
                 token_ids: history.as_slice().into(),
                 kv,
@@ -485,7 +498,7 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                         .kv
                         .execution_view(batch[0].token_ids.host()?, exec)?;
                     // SAFETY: view grants exclusive access to this append's state and retains leases.
-                    let (logits, token, hidden) = unsafe {
+                    let (_logits, token, hidden) = unsafe {
                         let mut scratch =
                             self.workspaces
                                 .acquire_tagged(prefill_suffix.len(), 1, exec)?;
@@ -503,15 +516,13 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                             exec,
                         )?
                     };
-                    let (rb_logits, rb_token) =
-                        unsafe { self.enqueue_readback(logits, token, exec)? };
-                    Ok((rb_logits, rb_token, hidden.unwrap()))
+                    let rb_token = unsafe { self.enqueue_token_readback(token, exec)? };
+                    Ok((rb_token, hidden.unwrap()))
                 },
             )
             .await?
         };
-        let first_token =
-            validate_prediction(prefill_token.as_slice()[0], prefill_logits.as_slice())?;
+        let first_token = validate_checked_token(prefill_token.as_slice()[0], vocab_size)?;
         stats.prefill_seconds = prefill_start.elapsed().as_secs_f64();
 
         let mut generated = Vec::with_capacity(max_new_tokens);
@@ -543,7 +554,7 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
             let t0 = Instant::now();
             let ids_arc = Arc::new(extend_ids_0);
             let rows = ids_arc.len();
-            let (rb_logits, rb_token, out_hidden) = with_context(|exec| {
+            let (rb_token, out_hidden) = with_context(|exec| {
                 value(unsafe {
                     (|| -> Result<_> {
                         let mut scratch = self.mtp_workspaces.acquire(rows, exec)?;
@@ -556,15 +567,15 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                             &mut scratch,
                             exec,
                         )?;
-                        let (rb_l, rb_t) = self.enqueue_readback(out.logits, out.token, exec)?;
-                        Ok((rb_l, rb_t, out.hidden))
+                        let rb_t = self.enqueue_token_readback(out.token, exec)?;
+                        Ok((rb_t, out.hidden))
                     })()
                 })
             })
             .schedule(&self.policy)?
             .await??;
             session.mtp.set_ready_len(prompt_end)?;
-            let d1 = validate_prediction(rb_token.as_slice()[0], rb_logits.as_slice())?;
+            let d1 = validate_checked_token(rb_token.as_slice()[0], vocab_size)?;
             stats.draft_extend_seconds += t0.elapsed().as_secs_f64();
             (d1, out_hidden)
         };
@@ -587,7 +598,7 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
             if remaining == 1 {
                 let t0 = Instant::now();
                 let suffix = Arc::new(vec![current_token]);
-                let (rb_logits, rb_token, last_hidden) = {
+                let (rb_token, last_hidden) = {
                     let mut input = ModelInput {
                         token_ids: history.as_slice().into(),
                         kv,
@@ -599,7 +610,7 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                             let mut view = batch[0]
                                 .kv
                                 .execution_view(batch[0].token_ids.host()?, exec)?;
-                            let (logits, token, hidden) = unsafe {
+                            let (_logits, token, hidden) = unsafe {
                                 let mut scratch =
                                     self.workspaces.acquire_tagged(1, 1, exec)?;
                                 let ids = self.uploads.upload(suffix.clone(), &[1], exec)?;
@@ -612,14 +623,13 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                                     exec,
                                 )?
                             };
-                            let (rb_l, rb_t) =
-                                unsafe { self.enqueue_readback(logits, token, exec)? };
-                            Ok((rb_l, rb_t, hidden.unwrap()))
+                            let rb_t = unsafe { self.enqueue_token_readback(token, exec)? };
+                            Ok((rb_t, hidden.unwrap()))
                         },
                     )
                     .await?
                 };
-                let next_tok = validate_prediction(rb_token.as_slice()[0], rb_logits.as_slice())?;
+                let next_tok = validate_checked_token(rb_token.as_slice()[0], vocab_size)?;
                 stats.verify_seconds += t0.elapsed().as_secs_f64();
                 stats.final_single_token_steps += 1;
                 generated.push(next_tok);
@@ -646,7 +656,7 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                 for step in 1..k_round {
                     let pos = committed_len + step - 1;
                     let step_ids = Arc::new(vec![*drafts.last().unwrap()]);
-                    let (rb_logits, rb_token, next_h) = with_context(|exec| {
+                    let (rb_token, next_h) = with_context(|exec| {
                         value(unsafe {
                             (|| -> Result<_> {
                                 let mut scratch = self.mtp_workspaces.acquire(1, exec)?;
@@ -659,16 +669,15 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                                     &mut scratch,
                                     exec,
                                 )?;
-                                let (rb_l, rb_t) =
-                                    self.enqueue_readback(out.logits, out.token, exec)?;
-                                Ok((rb_l, rb_t, out.hidden))
+                                let rb_t = self.enqueue_token_readback(out.token, exec)?;
+                                Ok((rb_t, out.hidden))
                             })()
                         })
                     })
                     .schedule(&self.policy)?
                     .await??;
                     session.mtp.set_ready_len(pos + 1)?;
-                    let dk = validate_prediction(rb_token.as_slice()[0], rb_logits.as_slice())?;
+                    let dk = validate_checked_token(rb_token.as_slice()[0], vocab_size)?;
                     drafts.push(dk);
                     h_step = next_h;
                 }
@@ -688,7 +697,7 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
             let verify_suffix = Arc::new(verify_history[committed_len..].to_vec());
 
             let t_verify = Instant::now();
-            let (rb_logits, rb_tokens, verify_hidden) = {
+            let (rb_tokens, verify_hidden) = {
                 let mut input = ModelInput {
                     token_ids: verify_history.as_slice().into(),
                     kv,
@@ -701,7 +710,7 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                         let mut view = batch[0]
                             .kv
                             .execution_view(batch[0].token_ids.host()?, exec)?;
-                        let (logits, tokens, hidden) = unsafe {
+                        let (_logits, tokens, hidden) = unsafe {
                             let mut scratch = self.workspaces.acquire_tagged(m, 2, exec)?;
                             let ids = self.uploads.upload(verify_suffix.clone(), &[m], exec)?;
                             self.compute_with_head(
@@ -713,14 +722,13 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                                 exec,
                             )?
                         };
-                        let (rb_l, rb_t) = unsafe { self.enqueue_readback(logits, tokens, exec)? };
-                        Ok((rb_l, rb_t, hidden.unwrap()))
+                        let rb_t = unsafe { self.enqueue_token_readback(tokens, exec)? };
+                        Ok((rb_t, hidden.unwrap()))
                     },
                 )
                 .await?
             };
-            let verify_tokens =
-                validate_row_predictions(rb_tokens.as_slice(), rb_logits.as_slice(), vocab_size)?;
+            let verify_tokens = validate_checked_tokens(rb_tokens.as_slice(), vocab_size)?;
             stats.verify_seconds += t_verify.elapsed().as_secs_f64();
 
             // Greedy prefix matching with exact EOS and max_new_tokens cutoffs.
@@ -825,7 +833,7 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
             let t_ext = Instant::now();
             let ext_ids = Arc::new(emitted);
             let ext_rows = ext_ids.len();
-            let (rb_logits, rb_token, out_hidden) = with_context(|exec| {
+            let (rb_token, out_hidden) = with_context(|exec| {
                 value(unsafe {
                     (|| -> Result<_> {
                         let mut scratch = self.mtp_workspaces.acquire(ext_rows, exec)?;
@@ -838,15 +846,15 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                             &mut scratch,
                             exec,
                         )?;
-                        let (rb_l, rb_t) = self.enqueue_readback(out.logits, out.token, exec)?;
-                        Ok((rb_l, rb_t, out.hidden))
+                        let rb_t = self.enqueue_token_readback(out.token, exec)?;
+                        Ok((rb_t, out.hidden))
                     })()
                 })
             })
             .schedule(&self.policy)?
             .await??;
             session.mtp.set_ready_len(new_main_len)?;
-            next_draft_1 = validate_prediction(rb_token.as_slice()[0], rb_logits.as_slice())?;
+            next_draft_1 = validate_checked_token(rb_token.as_slice()[0], vocab_size)?;
             cur_mtp_hidden = out_hidden;
             stats.draft_extend_seconds += t_ext.elapsed().as_secs_f64();
         }
@@ -866,6 +874,709 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
         self.tokenizer()
             .decode(tokens, true)
             .map_err(|e| ModelError::Execution(format!("tokenizer decode failed: {e}")).into())
+    }
+
+    /// Execute **packed multi-request greedy speculative decoding** across `B >= 1`
+    /// concurrent sessions sharing one `Qwen3_5StatePool`.
+    ///
+    /// - Packs prefill, MTP `draft_extend`, chained MTP `draft_decode`, and
+    ///   `B x M` target verification into single GPU passes so 35B weights are read
+    ///   once per round across all active requests (matching SGLang's batched NEXTN).
+    /// - Handles ragged prompt lengths, heterogeneous per-request acceptance counts,
+    ///   independent EOS / `max_new_tokens` completion, and cancellation cleanly.
+    pub async fn generate_speculative_batch_pooled(
+        &self,
+        requests: &mut [SpeculativeRequest<'_, T>],
+        config: SpeculativeConfig,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Vec<SpeculativeOutput>> {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        if requests.len() == 1 {
+            let req = &mut requests[0];
+            let out = self
+                .generate_speculative_pooled(
+                    req.kv,
+                    req.session,
+                    req.history,
+                    req.max_new_tokens,
+                    config,
+                    cancel,
+                )
+                .await?;
+            return Ok(vec![out]);
+        }
+
+        ensure!(self.mtp.is_some(), "MTP weights are not loaded");
+        config.validate()?;
+        let b = requests.len();
+        let vocab_size = self.local_config.text_config.vocab_size;
+        let first_pool = requests[0].kv.pool().clone();
+
+        for (i, req) in requests.iter().enumerate() {
+            ensure!(
+                Arc::ptr_eq(&first_pool, req.kv.pool()),
+                "packed speculative batch request {i} belongs to a different KV pool"
+            );
+            ensure!(
+                req.max_new_tokens > 0 && !req.history.is_empty(),
+                "request {i}: max_new_tokens and prompt must be non-empty"
+            );
+            self.validate_input(req.history)?;
+            ensure!(
+                !req.kv.is_pending() && req.history.len() > req.kv.ready_len(),
+                "request {i}: expected idle context with uncached prompt suffix"
+            );
+            ensure!(
+                config.num_draft_steps + 1 <= req.session.gdn_snapshots.max_steps(),
+                "request {i}: GDN snapshot capacity too small for K={}",
+                config.num_draft_steps
+            );
+            ensure!(
+                req.history.len() + req.max_new_tokens <= req.kv.max_seq_len()
+                    && req.history.len() + req.max_new_tokens + config.num_draft_steps
+                        <= req.session.mtp.max_seq_len(),
+                "request {i}: sequence capacity insufficient for prompt + max_new_tokens + draft"
+            );
+        }
+
+        let mut stats_vec: Vec<SpeculativeStats> = requests
+            .iter()
+            .map(|r| SpeculativeStats {
+                num_draft_steps: config.num_draft_steps,
+                gdn_snapshot_bytes: r.session.gdn_snapshots.byte_len(),
+                mtp_kv_bytes: r.session.mtp.byte_len(),
+                ..Default::default()
+            })
+            .collect();
+        let mut generated: Vec<Vec<u32>> = requests
+            .iter()
+            .map(|r| Vec::with_capacity(r.max_new_tokens))
+            .collect();
+        let mut finished_by_eos = vec![false; b];
+        let mut cancelled_flags = vec![false; b];
+
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Ok(stats_vec
+                .into_iter()
+                .map(|stats| SpeculativeOutput {
+                    tokens: Vec::new(),
+                    text: String::new(),
+                    finished_by_eos: false,
+                    cancelled: true,
+                    stats,
+                })
+                .collect());
+        }
+
+        // Flush any deferred multi-turn MTP extends individually before packed prefill.
+        for (i, req) in requests.iter_mut().enumerate() {
+            if let Some(pending) = req.session.pending_mtp_extend.take() {
+                let t0 = Instant::now();
+                req.session.mtp.truncate(pending.start_pos)?;
+                let ids_arc = Arc::new(pending.ids);
+                let rows = ids_arc.len();
+                let hidden = pending.hidden;
+                with_context(|exec| {
+                    value(unsafe {
+                        (|| -> Result<_> {
+                            let mut scratch = self.mtp_workspaces.acquire(rows, exec)?;
+                            let ids = self.uploads.upload(ids_arc.clone(), &[rows], exec)?;
+                            let _ = self.compute_mtp(
+                                &ids,
+                                &hidden,
+                                &mut req.session.mtp,
+                                pending.start_pos,
+                                &mut scratch,
+                                exec,
+                            )?;
+                            Ok(())
+                        })()
+                    })
+                })
+                .schedule(&self.policy)?
+                .await??;
+                req.session.mtp.set_ready_len(pending.start_pos + rows)?;
+                stats_vec[i].draft_extend_seconds += t0.elapsed().as_secs_f64();
+            }
+        }
+
+        // Phase 0: Packed Prefill over all B requests in ONE GPU pass.
+        let prefill_start = Instant::now();
+        let mut prompt_starts = Vec::with_capacity(b);
+        let mut prompt_ends = Vec::with_capacity(b);
+        let mut packed_prefill_ids = Vec::new();
+        for (i, req) in requests.iter().enumerate() {
+            let ps = req.kv.ready_len();
+            let pe = req.history.len();
+            ensure!(
+                req.session.mtp.ready_len() == ps,
+                "request {i}: MTP ready_len {} differs from main ready_len {ps}",
+                req.session.mtp.ready_len()
+            );
+            prompt_starts.push(ps);
+            prompt_ends.push(pe);
+            packed_prefill_ids.extend_from_slice(&req.history[ps..pe]);
+        }
+        let packed_prefill_ids = Arc::new(packed_prefill_ids);
+
+        let (rb_tokens, prefill_hidden) = with_context(|exec| {
+            value((|| -> Result<_> {
+                {
+                    let mut appends: Vec<_> = requests
+                        .iter_mut()
+                        .map(|req| {
+                            let count = req.history.len() - req.kv.ready_len();
+                            (&mut *req.kv, count)
+                        })
+                        .collect();
+                    KVContext::prepare_append_batch(&mut appends, exec)?;
+                }
+                let mut views = Vec::with_capacity(b);
+                for req in requests.iter_mut() {
+                    views.push(req.kv.execution_view(req.history.as_slice(), exec)?);
+                }
+                let (_logits, tokens, hidden) = unsafe {
+                    let ids = self.uploads.upload(
+                        packed_prefill_ids.clone(),
+                        &[packed_prefill_ids.len()],
+                        exec,
+                    )?;
+                    self.compute_packed(
+                        &ids,
+                        &mut views,
+                        None,
+                        HeadMode::LastLogitsAllHidden,
+                        exec,
+                    )?
+                };
+                let rb_t = unsafe { self.enqueue_token_readback(tokens, exec)? };
+                Ok((rb_t, hidden.unwrap()))
+            })())
+        })
+        .schedule(&self.policy)?
+        .await??;
+        for req in requests.iter_mut() {
+            req.kv.commit_append()?;
+        }
+        let first_tokens = validate_checked_tokens(rb_tokens.as_slice(), vocab_size)?;
+        let prefill_s = prefill_start.elapsed().as_secs_f64();
+
+        let mut active: Vec<usize> = Vec::with_capacity(b);
+        let mut prefill_row_offsets = Vec::with_capacity(b + 1);
+        prefill_row_offsets.push(0usize);
+        for i in 0..b {
+            let tok = first_tokens[i];
+            generated[i].push(tok);
+            requests[i].history.push(tok);
+            stats_vec[i].prefill_seconds = prefill_s;
+            stats_vec[i].total_generated_tokens = 1;
+            let len = prompt_ends[i] - prompt_starts[i];
+            prefill_row_offsets.push(prefill_row_offsets[i] + len);
+            if self.is_eos(tok) {
+                finished_by_eos[i] = true;
+            } else if generated[i].len() < requests[i].max_new_tokens {
+                active.push(i);
+            }
+        }
+
+        // Stash pending_mtp_extend for any request that already finished at token 1,
+        // and pack initial draft_extend inputs for remaining active requests.
+        let decode_started = Instant::now();
+        let mut next_draft_1: Vec<u32> = Vec::new();
+        let mut cur_mtp_hidden: Option<Tensor<T>> = None;
+
+        if !active.is_empty() {
+            let t_ext = Instant::now();
+            let mut ext_ids = Vec::new();
+            let mut row_req = Vec::new();
+            let mut row_pos = Vec::new();
+            let mut last_idx = Vec::with_capacity(active.len());
+            for (slot, &r) in active.iter().enumerate() {
+                let ps = prompt_starts[r];
+                let pe = prompt_ends[r];
+                ext_ids.extend_from_slice(&requests[r].history[ps + 1..pe + 1]);
+                for p in ps..pe {
+                    row_req.push(slot as i32);
+                    row_pos.push(p as i32);
+                }
+                last_idx.push((ext_ids.len() - 1) as i32);
+            }
+            let ext_ids_arc = Arc::new(ext_ids);
+            let ext_rows = ext_ids_arc.len();
+
+            let ext_src_rows: Option<Vec<i32>> = if active.len() == b {
+                None
+            } else {
+                let mut rows_idx = Vec::with_capacity(ext_rows);
+                for &r in &active {
+                    let src_row = prefill_row_offsets[r];
+                    let count = prefill_row_offsets[r + 1] - src_row;
+                    for off in 0..count {
+                        rows_idx.push((src_row + off) as i32);
+                    }
+                }
+                Some(rows_idx)
+            };
+
+            let (rb_t, out_h) = with_context(|exec| {
+                value((|| -> Result<_> {
+                    let mut mtp_refs: Vec<&mut MtpState<T>> = requests
+                        .iter_mut()
+                        .enumerate()
+                        .filter(|(i, _)| active.contains(i))
+                        .map(|(_, req)| &mut req.session.mtp)
+                        .collect();
+                    let tag = ((if ext_src_rows.is_some() { 2u32 } else { 1u32 }) << 16)
+                        | (mtp_refs.len() as u32);
+                    let out = unsafe {
+                        let mut scratch = self.mtp_workspaces.acquire_tagged(ext_rows, tag, exec)?;
+                        let ids = self.uploads.upload(ext_ids_arc.clone(), &[ext_rows], exec)?;
+                        exec.retain(prefill_hidden.into_shared_alias())?;
+                        self.compute_mtp_packed(
+                            &ids,
+                            &prefill_hidden,
+                            ext_src_rows.as_deref(),
+                            &mut mtp_refs,
+                            &row_req,
+                            &row_pos,
+                            &last_idx,
+                            &mut scratch,
+                            exec,
+                        )?
+                    };
+                    let rt = unsafe { self.enqueue_token_readback(out.token, exec)? };
+                    Ok((rt, out.hidden))
+                })())
+            })
+            .schedule(&self.policy)?
+            .await??;
+            drop(prefill_hidden);
+            for &r in &active {
+                requests[r].session.mtp.set_ready_len(prompt_ends[r])?;
+            }
+            next_draft_1 = validate_checked_tokens(rb_t.as_slice(), vocab_size)?;
+            cur_mtp_hidden = Some(out_h);
+            let ext_s = t_ext.elapsed().as_secs_f64();
+            for &r in &active {
+                stats_vec[r].draft_extend_seconds += ext_s;
+            }
+        } else {
+            drop(prefill_hidden);
+        }
+
+        // Phase 1: Packed Speculative Decode Loop.
+        while !active.is_empty() {
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
+                for &r in &active {
+                    cancelled_flags[r] = true;
+                }
+                break;
+            }
+            let a_len = active.len();
+            let mut committed_lens = Vec::with_capacity(a_len);
+            let mut k_rounds = Vec::with_capacity(a_len);
+            let mut drafts: Vec<Vec<u32>> = Vec::with_capacity(a_len);
+            let mut max_k = 0usize;
+            for (slot, &r) in active.iter().enumerate() {
+                let remaining = requests[r].max_new_tokens - generated[r].len();
+                let k_r = config.num_draft_steps.min(remaining.saturating_sub(1));
+                committed_lens.push(requests[r].kv.ready_len());
+                k_rounds.push(k_r);
+                max_k = max_k.max(k_r);
+                if k_r > 0 {
+                    let mut d = Vec::with_capacity(k_r);
+                    d.push(next_draft_1[slot]);
+                    drafts.push(d);
+                } else {
+                    drafts.push(Vec::new());
+                }
+            }
+
+            // Chained packed MTP draft decode for steps 1..max_k.
+            if max_k > 1 {
+                let t_draft = Instant::now();
+                let mut h_all = cur_mtp_hidden.take().unwrap();
+                let mut h_slots: Vec<usize> = (0..a_len).collect();
+                for step in 1..max_k {
+                    let need: Vec<usize> = (0..a_len).filter(|&s| k_rounds[s] > step).collect();
+                    let n_sub = need.len();
+                    let step_ids: Vec<u32> = need.iter().map(|&s| *drafts[s].last().unwrap()).collect();
+                    let step_ids_arc = Arc::new(step_ids);
+                    let row_req: Vec<i32> = (0..n_sub as i32).collect();
+                    let row_pos: Vec<i32> = need
+                        .iter()
+                        .map(|&s| (committed_lens[s] + step - 1) as i32)
+                        .collect();
+                    let last_idx: Vec<i32> = (0..n_sub as i32).collect();
+
+                    let step_src_rows: Option<Vec<i32>> = if need == h_slots {
+                        None
+                    } else {
+                        Some(
+                            need.iter()
+                                .map(|s| {
+                                    h_slots
+                                        .iter()
+                                        .position(|&hs| hs == *s)
+                                        .expect("monotonic active draft subset")
+                                        as i32
+                                })
+                                .collect(),
+                        )
+                    };
+
+                    let need_req_ids: Vec<usize> = need.iter().map(|&s| active[s]).collect();
+                    let (rb_t, next_h) = with_context(|exec| {
+                        value((|| -> Result<_> {
+                            let mut mtp_refs: Vec<&mut MtpState<T>> = requests
+                                .iter_mut()
+                                .enumerate()
+                                .filter(|(i, _)| need_req_ids.contains(i))
+                                .map(|(_, req)| &mut req.session.mtp)
+                                .collect();
+                            let tag = ((if step_src_rows.is_some() { 2u32 } else { 1u32 }) << 16)
+                                | (n_sub as u32);
+                            let out = unsafe {
+                                let mut scratch =
+                                    self.mtp_workspaces.acquire_tagged(n_sub, tag, exec)?;
+                                let ids =
+                                    self.uploads.upload(step_ids_arc.clone(), &[n_sub], exec)?;
+                                exec.retain(h_all.into_shared_alias())?;
+                                self.compute_mtp_packed(
+                                    &ids,
+                                    &h_all,
+                                    step_src_rows.as_deref(),
+                                    &mut mtp_refs,
+                                    &row_req,
+                                    &row_pos,
+                                    &last_idx,
+                                    &mut scratch,
+                                    exec,
+                                )?
+                            };
+                            let rt = unsafe { self.enqueue_token_readback(out.token, exec)? };
+                            Ok((rt, out.hidden))
+                        })())
+                    })
+                    .schedule(&self.policy)?
+                    .await??;
+                    drop(h_all);
+                    let d_next = validate_checked_tokens(rb_t.as_slice(), vocab_size)?;
+                    for (di, &s) in need.iter().enumerate() {
+                        drafts[s].push(d_next[di]);
+                        let r = active[s];
+                        requests[r]
+                            .session
+                            .mtp
+                            .set_ready_len(committed_lens[s] + step)?;
+                    }
+                    h_all = next_h;
+                    h_slots = need;
+                }
+                drop(h_all);
+                let draft_s = t_draft.elapsed().as_secs_f64();
+                for &r in &active {
+                    stats_vec[r].draft_decode_seconds += draft_s;
+                }
+            } else {
+                cur_mtp_hidden = None;
+            }
+
+            // Packed Batched Target Verify across ALL active requests in ONE 40-layer forward!
+            let mut verify_histories: Vec<Vec<u32>> = Vec::with_capacity(a_len);
+            let mut packed_verify_ids = Vec::new();
+            let mut verify_offsets = Vec::with_capacity(a_len + 1);
+            verify_offsets.push(0usize);
+            for (s, &r) in active.iter().enumerate() {
+                let cl = committed_lens[s];
+                let m = 1 + k_rounds[s];
+                let mut vh = Vec::with_capacity(cl + m);
+                vh.extend_from_slice(&requests[r].history[..cl + 1]);
+                vh.extend_from_slice(&drafts[s]);
+                packed_verify_ids.extend_from_slice(&vh[cl..]);
+                verify_histories.push(vh);
+                verify_offsets.push(verify_offsets[s] + m);
+            }
+            let total_m = packed_verify_ids.len();
+            let packed_verify_ids = Arc::new(packed_verify_ids);
+
+            let t_verify = Instant::now();
+            let uniform_verify = k_rounds.iter().all(|&k| k == k_rounds[0]);
+            let verify_graph = if uniform_verify && a_len > 1 {
+                self.prepare_packed_graph(
+                    requests[active[0]].kv,
+                    a_len,
+                    total_m,
+                    HeadMode::AllLogitsAllHidden,
+                    true,
+                )?
+            } else {
+                None
+            };
+            let (rb_t, verify_hidden) = with_context(|exec| {
+                value((|| -> Result<_> {
+                    let mut active_reqs: Vec<&mut SpeculativeRequest<'_, T>> = requests
+                        .iter_mut()
+                        .enumerate()
+                        .filter(|(i, _)| active.contains(i))
+                        .map(|(_, req)| req)
+                        .collect();
+                    {
+                        let mut appends: Vec<_> = active_reqs
+                            .iter_mut()
+                            .enumerate()
+                            .map(|(s, req)| (&mut *req.kv, 1 + k_rounds[s]))
+                            .collect();
+                        KVContext::prepare_append_batch(&mut appends, exec)?;
+                    }
+                    let mut views = Vec::with_capacity(a_len);
+                    let mut snaps = Vec::with_capacity(a_len);
+                    for (s, req) in active_reqs.iter_mut().enumerate() {
+                        views.push(req.kv.execution_view(verify_histories[s].as_slice(), exec)?);
+                        snaps.push(&mut req.session.gdn_snapshots);
+                    }
+                    if let Some(graph) = verify_graph.as_ref() {
+                        let (tokens, hidden) = unsafe {
+                            self.replay_packed_graph(
+                                graph,
+                                packed_verify_ids.as_slice(),
+                                &mut views,
+                                Some(&mut snaps),
+                                exec,
+                            )?
+                        };
+                        let rt = unsafe { self.enqueue_token_readback(tokens, exec)? };
+                        Ok((rt, hidden.unwrap()))
+                    } else {
+                        let (_logits, tokens, hidden) = unsafe {
+                            let ids = self
+                                .uploads
+                                .upload(packed_verify_ids.clone(), &[total_m], exec)?;
+                            self.compute_packed(
+                                &ids,
+                                &mut views,
+                                Some(&mut snaps),
+                                HeadMode::AllLogitsAllHidden,
+                                exec,
+                            )?
+                        };
+                        let rt = unsafe { self.enqueue_token_readback(tokens, exec)? };
+                        Ok((rt, Arc::new(hidden.unwrap())))
+                    }
+                })())
+            })
+            .schedule(&self.policy)?
+            .await??;
+            for &r in &active {
+                requests[r].kv.commit_append()?;
+            }
+            let all_verify_tokens = validate_checked_tokens(rb_t.as_slice(), vocab_size)?;
+            let verify_s = t_verify.elapsed().as_secs_f64();
+
+            // Per-request greedy prefix matching.
+            let mut emitted_list: Vec<Vec<u32>> = Vec::with_capacity(a_len);
+            let mut snap_indices: Vec<usize> = Vec::with_capacity(a_len);
+            let mut new_main_lens: Vec<usize> = Vec::with_capacity(a_len);
+            let mut continuing_slots: Vec<usize> = Vec::new();
+            let mut next_active: Vec<usize> = Vec::new();
+
+            for (s, &r) in active.iter().enumerate() {
+                let k_r = k_rounds[s];
+                let v_slice = &all_verify_tokens[verify_offsets[s]..verify_offsets[s + 1]];
+                let mut accepted_drafts = 0usize;
+                let mut emitted = Vec::with_capacity(1 + k_r);
+                let mut stopped_early = false;
+                for i in 0..k_r {
+                    if drafts[s][i] == v_slice[i] {
+                        accepted_drafts += 1;
+                        emitted.push(drafts[s][i]);
+                        if self.is_eos(drafts[s][i]) {
+                            finished_by_eos[r] = true;
+                            stopped_early = true;
+                            break;
+                        }
+                        if generated[r].len() + emitted.len() == requests[r].max_new_tokens {
+                            stopped_early = true;
+                            break;
+                        }
+                    } else {
+                        emitted.push(v_slice[i]);
+                        if self.is_eos(v_slice[i]) {
+                            finished_by_eos[r] = true;
+                        }
+                        stopped_early = true;
+                        break;
+                    }
+                }
+                if !stopped_early {
+                    let bonus = v_slice[k_r];
+                    emitted.push(bonus);
+                    if self.is_eos(bonus) {
+                        finished_by_eos[r] = true;
+                    }
+                }
+
+                let snap_idx = emitted.len() - 1;
+                let new_len = committed_lens[s] + emitted.len();
+                snap_indices.push(snap_idx);
+                new_main_lens.push(new_len);
+
+                stats_vec[r].verify_seconds += verify_s;
+                if k_r > 0 {
+                    stats_vec[r].verify_rounds += 1;
+                    stats_vec[r].proposed_draft_tokens += k_r;
+                    stats_vec[r].accepted_draft_tokens += accepted_drafts;
+                    if accepted_drafts == k_r {
+                        stats_vec[r].accept_all_rounds += 1;
+                    } else if accepted_drafts == 0 {
+                        stats_vec[r].accept_none_rounds += 1;
+                    } else {
+                        stats_vec[r].partial_accept_rounds += 1;
+                    }
+                } else {
+                    stats_vec[r].final_single_token_steps += 1;
+                }
+                generated[r].extend_from_slice(&emitted);
+                requests[r].history.extend_from_slice(&emitted);
+                stats_vec[r].total_generated_tokens = generated[r].len();
+
+                if !finished_by_eos[r] && generated[r].len() < requests[r].max_new_tokens {
+                    continuing_slots.push(s);
+                    next_active.push(r);
+                }
+                emitted_list.push(emitted);
+            }
+
+            // Fused single GPU submission:
+            // 1. Batched GPU kernel commit of accepted GDN snapshots (2 launches vs 2*B*30 D2D).
+            // 2. Truncate main KV & MTP KV on host.
+            // 3. Packed MTP draft_extend gathering accepted rows directly from `verify_hidden`
+            //    (zero intermediate allocation, zero intermediate CPU/GPU sync).
+            let t_post = Instant::now();
+            for (s, &r) in active.iter().enumerate() {
+                requests[r].kv.truncate(new_main_lens[s])?;
+                requests[r].session.mtp.truncate(committed_lens[s])?;
+            }
+            let mut ext_ids = Vec::new();
+            let mut row_req = Vec::new();
+            let mut row_pos = Vec::new();
+            let mut cont_src_rows = Vec::new();
+            let mut last_idx = Vec::with_capacity(next_active.len());
+            for (slot, &s) in continuing_slots.iter().enumerate() {
+                let cl = committed_lens[s];
+                let em = &emitted_list[s];
+                let src_base = verify_offsets[s];
+                ext_ids.extend_from_slice(em);
+                for off in 0..em.len() {
+                    row_req.push(slot as i32);
+                    row_pos.push((cl + off) as i32);
+                    cont_src_rows.push((src_base + off) as i32);
+                }
+                last_idx.push((ext_ids.len() - 1) as i32);
+            }
+            let cont_total_rows = ext_ids.len();
+            let ext_ids_arc = Arc::new(ext_ids);
+
+            let post_out = with_context(|exec| {
+                value((|| -> Result<_> {
+                    unsafe {
+                        {
+                            let mut active_reqs: Vec<&mut SpeculativeRequest<'_, T>> = requests
+                                .iter_mut()
+                                .enumerate()
+                                .filter(|(i, _)| active.contains(i))
+                                .map(|(_, req)| req)
+                                .collect();
+                            let mut ctxs: Vec<&mut Qwen3_5Context<T>> =
+                                Vec::with_capacity(active_reqs.len());
+                            let mut snaps: Vec<&GdnVerifySnapshots<T>> =
+                                Vec::with_capacity(active_reqs.len());
+                            for req in active_reqs.iter_mut() {
+                                let ctx = req.kv.state_mut().context.as_mut().ok_or_else(|| {
+                                    anyhow::anyhow!("missing hybrid context after packed verify")
+                                })?;
+                                ctxs.push(ctx);
+                                snaps.push(&req.session.gdn_snapshots);
+                            }
+                            self.commit_gdn_snapshots_packed(
+                                &mut ctxs,
+                                &snaps,
+                                &snap_indices,
+                                exec,
+                            )?;
+                        }
+                        if next_active.is_empty() {
+                            return Ok(None);
+                        }
+                        let mut mtp_refs: Vec<&mut MtpState<T>> = requests
+                            .iter_mut()
+                            .enumerate()
+                            .filter(|(i, _)| next_active.contains(i))
+                            .map(|(_, req)| &mut req.session.mtp)
+                            .collect();
+                        let tag = (2u32 << 16) | (mtp_refs.len() as u32);
+                        let mut scratch =
+                            self.mtp_workspaces
+                                .acquire_tagged(cont_total_rows, tag, exec)?;
+                        let ids = self
+                            .uploads
+                            .upload(ext_ids_arc.clone(), &[cont_total_rows], exec)?;
+                        exec.retain(verify_hidden.clone())?;
+                        let out = self.compute_mtp_packed(
+                            &ids,
+                            &*verify_hidden,
+                            Some(&cont_src_rows),
+                            &mut mtp_refs,
+                            &row_req,
+                            &row_pos,
+                            &last_idx,
+                            &mut scratch,
+                            exec,
+                        )?;
+                        let rt = self.enqueue_token_readback(out.token, exec)?;
+                        Ok(Some((rt, out.hidden)))
+                    }
+                })())
+            })
+            .schedule(&self.policy)?
+            .await??;
+            drop(verify_hidden);
+
+            let post_s = t_post.elapsed().as_secs_f64();
+            if let Some((rb_t, out_h)) = post_out {
+                for &s in &continuing_slots {
+                    let r = active[s];
+                    requests[r].session.mtp.set_ready_len(new_main_lens[s])?;
+                }
+                next_draft_1 = validate_checked_tokens(rb_t.as_slice(), vocab_size)?;
+                cur_mtp_hidden = Some(out_h);
+                for &r in &next_active {
+                    stats_vec[r].draft_extend_seconds += post_s;
+                }
+            } else {
+                for &r in &active {
+                    stats_vec[r].rollback_seconds += post_s;
+                }
+            }
+            active = next_active;
+        }
+
+        let decode_wall_s = decode_started.elapsed().as_secs_f64();
+        let mut results = Vec::with_capacity(b);
+        for i in 0..b {
+            stats_vec[i].decode_wall_seconds = decode_wall_s;
+            let text = self.decode_tokens(&generated[i])?;
+            results.push(SpeculativeOutput {
+                tokens: std::mem::take(&mut generated[i]),
+                text,
+                finished_by_eos: finished_by_eos[i],
+                cancelled: cancelled_flags[i],
+                stats: stats_vec[i],
+            });
+        }
+        Ok(results)
     }
 }
 
@@ -1264,7 +1975,9 @@ mod tests {
             return Ok(());
         }
         let policy = cuda_async::device_context::global_policy(0)?;
-        let engine = Qwen3_5Engine::<bf16>::load_with_mtp(&dir, &policy).await?;
+        let engine = Qwen3_5Engine::<bf16>::load_with_mtp(&dir, &policy)
+            .await?
+            .with_cuda_graphs();
         let pool = Qwen3_5StatePool::new(&engine, engine.kv_pool_config(64)?, &policy).await?;
         let initial_pool = pool.metrics();
 
@@ -1627,6 +2340,341 @@ mod tests {
         assert_eq!(spec.tokens, baseline, "35B speculative output diverged from greedy baseline");
         kv.release();
         assert_eq!(pool.metrics(), initial_pool, "KV leak on 35B speculative run");
+        Ok(())
+    }
+
+    /// Packed multi-request batch parity test on `tiny_mtp`:
+    /// - Ragged `B = 4` prompts with different lengths & `max_new_tokens` budgets.
+    /// - Both `K = 0` packed `CausalModel::forward` AND `K = 3` packed
+    ///   `generate_speculative_batch_pooled` must match single-request greedy baselines
+    ///   token-for-token with zero KV pool leaks!
+    #[tokio::test]
+    async fn packed_multi_request_forward_and_speculative_match_single_baselines() -> Result<()> {
+        let _gpu = crate::runner::GPU_TEST_LOCK.lock().await;
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("artifacts/qwen3_5/tiny_mtp");
+        if !dir.join("model.safetensors").exists() {
+            eprintln!("skipping tiny_mtp packed batch test (fixture not generated)");
+            return Ok(());
+        }
+        let policy = cuda_async::device_context::global_policy(0)?;
+        let engine = Qwen3_5Engine::<bf16>::load_with_mtp(&dir, &policy)
+            .await?
+            .with_cuda_graphs();
+        let mut pool_cfg = engine.kv_pool_config(64)?;
+        pool_cfg.max_rows = 4;
+        pool_cfg.num_slots = 64 * 4;
+        let pool = Qwen3_5StatePool::new(&engine, pool_cfg, &policy).await?;
+        let initial_pool = pool.metrics();
+
+        let prompts: [Vec<u32>; 4] = [
+            vec![1, 7, 9, 3, 12],
+            vec![5, 11, 2],
+            vec![42, 13, 8, 99, 4, 6, 17],
+            vec![1, 7, 9, 3, 12],
+        ];
+        let budgets = [8usize, 5, 10, 6];
+
+        // 1. Single-request B=1 baselines.
+        let mut baselines = Vec::with_capacity(4);
+        for (p, &b) in prompts.iter().zip(&budgets) {
+            baselines.push(run_greedy_baseline(&engine, &pool, &policy, p, b).await?);
+        }
+        assert_eq!(pool.metrics(), initial_pool);
+
+        // 2. Packed K=0 `CausalModel::forward` over ragged B=4 prompts with staggered completion.
+        {
+            let mut kvs: Vec<_> = (0..4)
+                .map(|_| KVContext::new(pool.clone()))
+                .collect::<std::result::Result<_, _>>()?;
+            let mut histories = prompts.to_vec();
+            let mut gens: Vec<Vec<u32>> = vec![Vec::new(); 4];
+            for _ in 0..10 {
+                let active: Vec<usize> = (0..4).filter(|&i| gens[i].len() < budgets[i]).collect();
+                if active.is_empty() {
+                    break;
+                }
+                let mut inputs: Vec<ModelInput<'_, Qwen3_5StatePool<bf16>>> = kvs
+                    .iter_mut()
+                    .enumerate()
+                    .filter(|(i, _)| gens[*i].len() < budgets[*i])
+                    .map(|(i, kv)| ModelInput {
+                        token_ids: histories[i].as_slice().into(),
+                        kv,
+                    })
+                    .collect();
+                let outs = engine.forward(&mut inputs, policy.clone()).await;
+                for (idx, res) in active.into_iter().zip(outs) {
+                    let tok = res?.read().await?;
+                    gens[idx].push(tok);
+                    histories[idx].push(tok);
+                }
+            }
+            for kv in kvs {
+                kv.release();
+            }
+            assert_eq!(pool.metrics(), initial_pool, "KV leak after packed K=0");
+            for i in 0..4 {
+                assert_eq!(
+                    gens[i], baselines[i],
+                    "packed K=0 request {i} diverged from B=1 baseline"
+                );
+            }
+        }
+
+        // 3. Packed K=3 `generate_speculative_batch_pooled` over the exact same ragged B=4 batch.
+        {
+            let cfg = SpeculativeConfig { num_draft_steps: 3 };
+            let mut kvs = Vec::with_capacity(4);
+            let mut sessions = Vec::with_capacity(4);
+            for _ in 0..4 {
+                kvs.push(KVContext::new(pool.clone())?);
+                sessions.push(engine.new_speculative_session(64, cfg).await?);
+            }
+            let mut histories = prompts.to_vec();
+            let outs = {
+                let mut reqs: Vec<SpeculativeRequest<'_, bf16>> = kvs
+                    .iter_mut()
+                    .zip(sessions.iter_mut())
+                    .zip(histories.iter_mut())
+                    .enumerate()
+                    .map(|(i, ((kv, session), history))| SpeculativeRequest {
+                        kv,
+                        session,
+                        history,
+                        max_new_tokens: budgets[i],
+                    })
+                    .collect();
+                engine
+                    .generate_speculative_batch_pooled(&mut reqs, cfg, None)
+                    .await?
+            };
+            for kv in kvs {
+                kv.release();
+            }
+            drop(sessions);
+            assert_eq!(pool.metrics(), initial_pool, "KV leak after packed K=3");
+            let gm = engine.cuda_graph_metrics();
+            assert!(
+                gm.captures > 0 && gm.replays > 0,
+                "expected PackedGraph captures and replays, got {gm:?}"
+            );
+            for i in 0..4 {
+                assert_eq!(
+                    outs[i].tokens, baselines[i],
+                    "packed K=3 request {i} diverged from B=1 baseline"
+                );
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Cross-compile every new W14 / packed B>1 / grouped-MoE cuTile kernel directly to
+    /// `sm_89` (RTX 4090) cubins via `tileiras --gpu-name sm_89`, verifying full Ada/Ampere
+    /// compatibility (no Hopper-only `sm_90` or Blackwell-only `sm_120` ops).
+    #[test]
+    fn w14_packed_and_grouped_moe_kernels_compile_for_sm89() -> Result<()> {
+        use cutile::{
+            compile_api::KernelCompiler,
+            cutile_compiler::cuda_tile_runtime_utils::{run_tileiras, TileirasOptions},
+        };
+        let s1: &[i32] = &[1];
+        let s2: &[i32] = &[-1, 1];
+        let specs: Vec<(&str, Vec<&str>, Vec<(&str, &[i32])>)> = vec![
+            ("moe_count_experts", vec![], vec![]),
+            ("moe_prefix_blocks", vec!["8", "16"], vec![]),
+            (
+                "moe_prefix_blocks_16",
+                vec!["16", "16"],
+                vec![("expert_counts", s2)],
+            ),
+            ("moe_scatter_slots", vec!["16"], vec![]),
+            (
+                "expert_mma_grouped",
+                vec!["bf16", "2048", "1024", "16"],
+                vec![("x", s2), ("weight", s2), ("block_slots", s2)],
+            ),
+            (
+                "expert_mma_grouped_partition",
+                vec!["bf16", "2048", "1024", "16"],
+                vec![("x", s2), ("weight", s2), ("block_slots", s2)],
+            ),
+            (
+                "shared_gate_up_mma",
+                vec!["bf16", "2048", "16", "64", "32"],
+                vec![("out", s2), ("x", s2), ("gate", s2), ("up", s2)],
+            ),
+            (
+                "argmax_blocks_checked",
+                vec!["4096"],
+                vec![("maxima", s2), ("indices", s2), ("logits", s2)],
+            ),
+            (
+                "argmax_final_checked",
+                vec!["64"],
+                vec![("out", s1), ("maxima", s2), ("indices", s2)],
+            ),
+            (
+                "gather_rows",
+                vec!["bf16"],
+                vec![("out", s2), ("x", s2), ("indices", s1)],
+            ),
+            (
+                "conv_packed",
+                vec!["bf16", "8192", "false"],
+                vec![
+                    ("live_ptrs", s1),
+                    ("snap_ptrs", s1),
+                    ("req_offsets", s1),
+                    ("x", s2),
+                    ("weight", s2),
+                ],
+            ),
+            (
+                "conv_packed",
+                vec!["bf16", "8192", "true"],
+                vec![
+                    ("live_ptrs", s1),
+                    ("snap_ptrs", s1),
+                    ("req_offsets", s1),
+                    ("x", s2),
+                    ("weight", s2),
+                ],
+            ),
+            (
+                "delta_packed",
+                vec!["bf16", "16", "32", "128", "128", "false"],
+                vec![
+                    ("live_ptrs", s1),
+                    ("snap_ptrs", s1),
+                    ("req_offsets", s1),
+                    ("qkv", s2),
+                    ("a", s2),
+                    ("b", s2),
+                    ("a_log", s1),
+                    ("dt", s1),
+                ],
+            ),
+            (
+                "delta_packed",
+                vec!["bf16", "16", "32", "128", "128", "true"],
+                vec![
+                    ("live_ptrs", s1),
+                    ("snap_ptrs", s1),
+                    ("req_offsets", s1),
+                    ("qkv", s2),
+                    ("a", s2),
+                    ("b", s2),
+                    ("a_log", s1),
+                    ("dt", s1),
+                ],
+            ),
+            (
+                "qk_packed",
+                vec!["bf16", "256", "64", "true"],
+                vec![
+                    ("x", s2),
+                    ("w", s1),
+                    ("frequencies", s1),
+                    ("row_positions", s1),
+                ],
+            ),
+            (
+                "cache_store_pooled_packed",
+                vec!["bf16", "256"],
+                vec![
+                    ("k", s2),
+                    ("v", s2),
+                    ("row_table_offsets", s1),
+                    ("row_positions", s1),
+                ],
+            ),
+            (
+                "cache_store_mtp_packed",
+                vec!["bf16", "256"],
+                vec![
+                    ("mtp_kv_ptrs", s1),
+                    ("k", s2),
+                    ("v", s2),
+                    ("row_req", s1),
+                    ("row_positions", s1),
+                ],
+            ),
+            (
+                "gqa_attention_pooled_packed",
+                vec!["bf16", "256", "16", "2"],
+                vec![
+                    ("out", s2),
+                    ("q", s2),
+                    ("k", s2),
+                    ("v", s2),
+                    ("gate", s2),
+                    ("row_table_offsets", s1),
+                    ("row_positions", s1),
+                ],
+            ),
+            (
+                "gqa_attention_mtp_packed",
+                vec!["bf16", "256", "16", "2", "32"],
+                vec![
+                    ("out", s2),
+                    ("q", s2),
+                    ("mtp_kv_ptrs", s1),
+                    ("gate", s2),
+                    ("row_req", s1),
+                    ("row_positions", s1),
+                ],
+            ),
+            (
+                "commit_conv_packed",
+                vec!["bf16", "8192"],
+                vec![("live_ptrs", s1), ("snap_ptrs", s1), ("snap_indices", s1)],
+            ),
+            (
+                "commit_recurrent_packed",
+                vec!["32", "128", "128"],
+                vec![("live_ptrs", s1), ("snap_ptrs", s1), ("snap_indices", s1)],
+            ),
+        ];
+        let opts = TileirasOptions::default();
+        for (name, generics, strides) in specs {
+            let artifacts = KernelCompiler::new(
+                super::super::kernels::__module_ast_self,
+                "ops",
+                name,
+            )
+            .target("sm_89")
+            .generics(generics.iter().map(|s| (*s).to_string()).collect())
+            .strides(&strides)
+            .compile()
+            .map_err(|e| anyhow::anyhow!("sm_89 frontend compile failed for {name}: {e}"))?;
+            let bc = artifacts
+                .bytecode()
+                .map_err(|e| anyhow::anyhow!("sm_89 bytecode serialize failed for {name}: {e}"))?;
+            let cubin = run_tileiras(&bc, "sm_89", &opts)
+                .map_err(|e| anyhow::anyhow!("tileiras --gpu-name sm_89 failed for {name}: {e}"))?;
+            assert!(
+                !cubin.is_empty(),
+                "empty sm_89 cubin generated for {name}"
+            );
+            if matches!(name, "expert_mma_grouped" | "shared_gate_up_mma") {
+                let tmp = std::env::temp_dir().join(format!("qwen3_5_sm89_{name}.cubin"));
+                std::fs::write(&tmp, &cubin)?;
+                let out = std::process::Command::new("/usr/local/cuda-13.2/bin/cuobjdump")
+                    .args(["--dump-sass", tmp.to_str().unwrap()])
+                    .output();
+                let _ = std::fs::remove_file(&tmp);
+                if let Ok(out) = out {
+                    if out.status.success() {
+                        let sass = String::from_utf8_lossy(&out.stdout);
+                        assert!(
+                            sass.contains("HMMA"),
+                            "{name} did not emit HMMA instructions on sm_89"
+                        );
+                    }
+                }
+            }
+        }
         Ok(())
     }
 }

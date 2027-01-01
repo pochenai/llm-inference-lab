@@ -11,7 +11,7 @@ use cutile::{
     tensor::Tensor,
 };
 
-const MAX_IDLE_BUFFERS: usize = 4;
+const MAX_IDLE_BUFFERS: usize = 32;
 
 /// Reusable integer upload destinations, exclusively leased per submission.
 #[derive(Default)]

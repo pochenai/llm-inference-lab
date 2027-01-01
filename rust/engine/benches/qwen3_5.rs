@@ -7,7 +7,10 @@ use clap::{Parser, ValueEnum};
 use cutile::core::bf16;
 use engine::runner::{
     kv_pool::{KVContext, KVPool},
-    model::{CausalModel, ModelInput, Qwen3_5Engine, Qwen3_5StatePool, SpeculativeConfig},
+    model::{
+        CausalModel, ModelInput, Qwen3_5Engine, Qwen3_5StatePool, SpeculativeConfig,
+        SpeculativeRequest,
+    },
 };
 use serde_json::json;
 
@@ -101,10 +104,6 @@ async fn main() -> Result<()> {
     );
     if let Some(k) = args.speculative_steps {
         ensure!(k > 0, "--speculative-steps must be at least 1");
-        ensure!(
-            !args.cuda_graph,
-            "speculative CUDA Graph replay is not yet enabled; omit --cuda-graph"
-        );
     }
     let samples = args
         .warmup
@@ -117,10 +116,12 @@ async fn main() -> Result<()> {
     let profiler_stop =
         unsafe { driver.get::<unsafe extern "C" fn() -> i32>(b"cuProfilerStop\0")? };
     let policy = cuda_async::device_context::global_policy(0)?;
-    let model = Arc::new(if args.speculative_steps.is_some() {
-        Qwen3_5Engine::<bf16>::load_with_mtp(&args.model_dir, &policy).await?
-    } else {
-        let m = Qwen3_5Engine::<bf16>::load(&args.model_dir, &policy).await?;
+    let model = Arc::new({
+        let m = if args.speculative_steps.is_some() {
+            Qwen3_5Engine::<bf16>::load_with_mtp(&args.model_dir, &policy).await?
+        } else {
+            Qwen3_5Engine::<bf16>::load(&args.model_dir, &policy).await?
+        };
         if args.cuda_graph {
             m.with_cuda_graphs()
         } else {
@@ -178,37 +179,35 @@ async fn main() -> Result<()> {
                 sessions.push(model.new_speculative_session(capacity, cfg).await?);
             }
             let cohort_started = Instant::now();
-            let mut outputs = Vec::with_capacity(args.concurrency);
-            if args.concurrency == 1 {
-                let mut history = prompt_ids.clone();
+            let mut histories = vec![prompt_ids.clone(); args.concurrency];
+            let outputs = if args.concurrency == 1 {
                 let out = model
                     .generate_speculative_pooled(
                         &mut kvs[0],
                         &mut sessions[0],
-                        &mut history,
+                        &mut histories[0],
                         args.output_tokens,
                         cfg,
                         None,
                     )
                     .await?;
-                outputs.push(out);
+                vec![out]
             } else {
-                let futs: Vec<_> = kvs
+                let mut reqs: Vec<SpeculativeRequest<'_, bf16>> = kvs
                     .iter_mut()
                     .zip(sessions.iter_mut())
-                    .map(|(kv, sess)| {
-                        let model = model.clone();
-                        let mut history = prompt_ids.clone();
-                        let max_new = args.output_tokens;
-                        async move {
-                            model
-                                .generate_speculative_pooled(kv, sess, &mut history, max_new, cfg, None)
-                                .await
-                        }
+                    .zip(histories.iter_mut())
+                    .map(|((kv, session), history)| SpeculativeRequest {
+                        kv,
+                        session,
+                        history,
+                        max_new_tokens: args.output_tokens,
                     })
                     .collect();
-                outputs = futures::future::try_join_all(futs).await?;
-            }
+                model
+                    .generate_speculative_batch_pooled(&mut reqs, cfg, None)
+                    .await?
+            };
             let cohort_seconds = cohort_started.elapsed().as_secs_f64();
             let peak_pool_bytes = pool.metrics().layers.assigned_bytes;
             for kv in kvs {
@@ -267,6 +266,7 @@ async fn main() -> Result<()> {
                     "kv_released": true,
                     "workspace": workspace,
                     "mtp_workspace": mtp_workspace,
+                    "cuda_graph": model.cuda_graph_metrics(),
                     "generated_ids": first.tokens,
                 })
             );
@@ -621,7 +621,7 @@ async fn run_w14_matrix(args: &Args) -> Result<()> {
             );
         }
 
-        // K=3 Speculative Eager
+        // K=3 Speculative Packed Batch
         let cfg = SpeculativeConfig { num_draft_steps: 3 };
         for iter in 0..(warmup + iters) {
             let mut kvs = Vec::with_capacity(conc);
@@ -630,21 +630,24 @@ async fn run_w14_matrix(args: &Args) -> Result<()> {
                 kvs.push(KVContext::new(pool.clone())?);
                 sessions.push(model.new_speculative_session(cap, cfg).await?);
             }
+            let mut histories = vec![code_ids.clone(); conc];
             let t_all = Instant::now();
-            let futs: Vec<_> = kvs
-                .iter_mut()
-                .zip(sessions.iter_mut())
-                .map(|(kv, sess)| {
-                    let model = model.clone();
-                    let mut h = code_ids.clone();
-                    async move {
-                        model
-                            .generate_speculative_pooled(kv, sess, &mut h, max_new, cfg, None)
-                            .await
-                    }
-                })
-                .collect();
-            let outs = futures::future::try_join_all(futs).await?;
+            let outs = {
+                let mut reqs: Vec<SpeculativeRequest<'_, bf16>> = kvs
+                    .iter_mut()
+                    .zip(sessions.iter_mut())
+                    .zip(histories.iter_mut())
+                    .map(|((kv, session), history)| SpeculativeRequest {
+                        kv,
+                        session,
+                        history,
+                        max_new_tokens: max_new,
+                    })
+                    .collect();
+                model
+                    .generate_speculative_batch_pooled(&mut reqs, cfg, None)
+                    .await?
+            };
             let wall_s = t_all.elapsed().as_secs_f64();
             let peak_pool = pool.metrics().layers.assigned_bytes;
             let total_toks: usize = outs.iter().map(|o| o.tokens.len()).sum();

@@ -32,7 +32,7 @@ struct Bank<T: DType> {
 
 struct Workspace<T: DType> {
     rows: usize,
-    tag: u8,
+    tag: u32,
     context: Arc<Context>,
     banks: [Bank<T>; 3],
     bytes: usize,
@@ -78,12 +78,12 @@ impl<T: DType> WorkspacePool<T> {
         self.acquire_tagged(rows, 0, exec)
     }
 
-    /// Acquire a workspace distinguished by `(rows, tag)` so distinct head/MTP
+    /// Acquire a workspace distinguished by `(rows, tag)` so distinct head/MTP/batch
     /// scratch layouts never collide on the same row count.
     pub(super) unsafe fn acquire_tagged(
         self: &Arc<Self>,
         rows: usize,
-        tag: u8,
+        tag: u32,
         exec: &ExecutionContext,
     ) -> Result<Scratch<T>> {
         let _range = crate::profiling::ScopedRange::new(c"qwen3_5.workspace.checkout");

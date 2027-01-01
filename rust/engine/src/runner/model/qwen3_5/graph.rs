@@ -240,6 +240,183 @@ impl<T: DType> DecodeGraphs<T> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PackedGraphKey {
+    pub pool_key: usize,
+    pub batch_size: usize,
+    pub rows: usize,
+    pub head_mode: u8,
+    pub is_verify: bool,
+}
+
+pub(super) struct PackedGraphData<T: DType> {
+    pub ids: Tensor<u32>,
+    pub req_offsets: Tensor<i32>,
+    pub last_row_indices: Tensor<i32>,
+    pub row_positions: Tensor<i32>,
+    pub row_table_offsets: Tensor<i32>,
+    pub delta_live_ptrs: Tensor<u64>,
+    pub delta_snap_ptrs: Tensor<u64>,
+    pub cache: GraphCacheStorage<T>,
+}
+
+pub(super) type PackedComputeOutput<T> = (Tensor<f32>, Tensor<i32>, Option<Tensor<T>>);
+
+pub(super) struct PackedGraph<T: DType> {
+    pub key: PackedGraphKey,
+    pub data: PackedGraphData<T>,
+    pub graph: CudaGraph<Result<PackedComputeOutput<T>>>,
+    pub token: Arc<Tensor<i32>>,
+    pub hidden: Option<Arc<Tensor<T>>>,
+    pub host_ids: PinnedHostBuffer<u32>,
+    pub host_req_offsets: PinnedHostBuffer<i32>,
+    pub host_last_row_indices: PinnedHostBuffer<i32>,
+    pub host_row_positions: PinnedHostBuffer<i32>,
+    pub host_row_table_offsets: PinnedHostBuffer<i32>,
+    pub host_delta_live_ptrs: PinnedHostBuffer<u64>,
+    pub host_delta_snap_ptrs: PinnedHostBuffer<u64>,
+}
+
+impl<T: DType> PackedGraph<T> {
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn replay(
+        self: &Arc<Self>,
+        ids: &[u32],
+        req_offsets: &[i32],
+        last_row_indices: &[i32],
+        row_positions: &[i32],
+        row_table_offsets: &[i32],
+        delta_live_ptrs: &[u64],
+        delta_snap_ptrs: &[u64],
+        exec: &ExecutionContext,
+    ) -> Result<()> {
+        ensure!(
+            exec.context().cu_ctx() == self.data.ids.context().cu_ctx(),
+            "packed graph replay CUDA context mismatch"
+        );
+        ensure!(
+            ids.len() == self.data.ids.size()
+                && req_offsets.len() == self.data.req_offsets.size()
+                && last_row_indices.len() == self.data.last_row_indices.size()
+                && row_positions.len() == self.data.row_positions.size()
+                && row_table_offsets.len() == self.data.row_table_offsets.size()
+                && delta_live_ptrs.len() == self.data.delta_live_ptrs.size()
+                && delta_snap_ptrs.len() == self.data.delta_snap_ptrs.size(),
+            "packed graph input slice size mismatch"
+        );
+        exec.retain(self.clone())?;
+        let stream = exec.get_cuda_stream();
+        macro_rules! stage_and_copy {
+            ($src:expr, $host:expr, $dev:expr) => {
+                std::ptr::copy_nonoverlapping($src.as_ptr(), $host.as_ptr().cast_mut(), $src.len());
+                memcpy_htod_async(
+                    $dev.device_pointer().cu_deviceptr(),
+                    $host.as_ptr(),
+                    $src.len(),
+                    stream,
+                )?;
+            };
+        }
+        stage_and_copy!(ids, self.host_ids, self.data.ids);
+        stage_and_copy!(req_offsets, self.host_req_offsets, self.data.req_offsets);
+        stage_and_copy!(
+            last_row_indices,
+            self.host_last_row_indices,
+            self.data.last_row_indices
+        );
+        stage_and_copy!(
+            row_positions,
+            self.host_row_positions,
+            self.data.row_positions
+        );
+        stage_and_copy!(
+            row_table_offsets,
+            self.host_row_table_offsets,
+            self.data.row_table_offsets
+        );
+        if !delta_live_ptrs.is_empty() {
+            stage_and_copy!(
+                delta_live_ptrs,
+                self.host_delta_live_ptrs,
+                self.data.delta_live_ptrs
+            );
+        }
+        if !delta_snap_ptrs.is_empty() {
+            stage_and_copy!(
+                delta_snap_ptrs,
+                self.host_delta_snap_ptrs,
+                self.data.delta_snap_ptrs
+            );
+        }
+        self.graph.launch().execute(exec)?;
+        Ok(())
+    }
+}
+
+pub(super) struct PackedGraphs<T: DType> {
+    entries: Mutex<Vec<Arc<PackedGraph<T>>>>,
+    captures: AtomicU64,
+    replays: AtomicU64,
+}
+
+impl<T: DType> Default for PackedGraphs<T> {
+    fn default() -> Self {
+        Self {
+            entries: Mutex::default(),
+            captures: AtomicU64::new(0),
+            replays: AtomicU64::new(0),
+        }
+    }
+}
+
+impl<T: DType> PackedGraphs<T> {
+    fn idle(entry: &Arc<PackedGraph<T>>) -> bool {
+        Arc::strong_count(entry) == 1
+            && Arc::strong_count(&entry.token) == 1
+            && entry
+                .hidden
+                .as_ref()
+                .is_none_or(|h| Arc::strong_count(h) == 1)
+    }
+
+    pub fn acquire(
+        &self,
+        key: PackedGraphKey,
+        build: impl FnOnce() -> Result<PackedGraph<T>>,
+    ) -> Result<Arc<PackedGraph<T>>> {
+        {
+            let entries = self.entries.lock().unwrap();
+            if let Some(entry) = entries.iter().find(|e| e.key == key && Self::idle(e)) {
+                return Ok(entry.clone());
+            }
+        }
+        let entry = Arc::new(build()?);
+        self.captures.fetch_add(1, Ordering::Relaxed);
+        let mut entries = self.entries.lock().unwrap();
+        if entries.len() == 8 {
+            if let Some(index) = entries.iter().position(Self::idle) {
+                entries.swap_remove(index);
+            }
+        }
+        if entries.len() < 8 {
+            entries.push(entry.clone());
+        }
+        Ok(entry)
+    }
+
+    pub fn replayed(&self) {
+        self.replays.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn metrics(&self) -> CudaGraphMetrics {
+        CudaGraphMetrics {
+            captures: self.captures.load(Ordering::Relaxed),
+            replays: self.replays.load(Ordering::Relaxed),
+            cached_graphs: self.entries.lock().unwrap().len(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

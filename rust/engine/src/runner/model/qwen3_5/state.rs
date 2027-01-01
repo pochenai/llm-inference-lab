@@ -229,6 +229,36 @@ impl<T: DType + DeviceCopy + ElementType> Qwen3_5ExecutionView<'_, T> {
         self.positions.start
     }
 
+    pub(super) fn len(&self) -> usize {
+        self.positions.len()
+    }
+
+    /// Validate write authority and retain this request's pooled KV storage for
+    /// packed multi-request execution (without launching per-request KV stores).
+    pub(super) unsafe fn pooled_attention_info(
+        &mut self,
+        layer: usize,
+    ) -> Result<AttentionView<T>> {
+        let Some(LayerState::PooledAttention { index }) = self.layers.get(layer) else {
+            anyhow::bail!("packed batch execution requires pooled attention storage");
+        };
+        let (pool, state) = self
+            .pooled
+            .as_mut()
+            .context("missing pooled KV for packed execution")?;
+        let _write = pool.write_view(state, *index, self.positions.clone(), self.exec)?;
+        let view = pool.read_view(state, *index, 0..self.positions.end)?;
+        view.retain(self.exec)?;
+        let (k, v, table) = view.tensors();
+        Ok(AttentionView {
+            k: k.clone(),
+            v: v.clone(),
+            table: table.device_pointer(),
+            table_offset: view.row() * view.table_width(),
+            pooled: true,
+        })
+    }
+
     /// Validate pending write authority and retain this replay's session storage.
     pub(super) unsafe fn graph_metadata(&mut self) -> Result<Vec<u64>> {
         ensure!(

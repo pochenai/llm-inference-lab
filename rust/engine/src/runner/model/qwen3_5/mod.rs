@@ -41,7 +41,7 @@ pub use shard_transfer::{
 };
 pub use snapshot::Qwen3_5Snapshot;
 pub use speculative::{
-    SpeculativeConfig, SpeculativeOutput, SpeculativeSession, SpeculativeStats,
+    SpeculativeConfig, SpeculativeOutput, SpeculativeRequest, SpeculativeSession, SpeculativeStats,
     DEFAULT_SPECULATIVE_DRAFT_STEPS,
 };
 pub use state::{Qwen3_5Context, Qwen3_5ExecutionView};

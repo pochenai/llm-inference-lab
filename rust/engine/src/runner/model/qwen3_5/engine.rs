@@ -51,7 +51,11 @@ use std::{collections::HashMap, ffi::CString, path::Path, sync::Arc};
 use crate::profiling::ScopedRange;
 
 use anyhow::{ensure, Result};
-use cuda_async::{device_operation::*, scheduling_policies::SchedulingPolicy};
+use cuda_async::{
+    device_buffer::DevicePointer,
+    device_operation::*,
+    scheduling_policies::SchedulingPolicy,
+};
 use cutile::{
     api,
     core::{bf16, ElementType},
@@ -69,7 +73,8 @@ use super::{
     fp8::{self, FP8_BLOCK_SIZE, FP8_VECTOR_COLUMNS},
     graph::{
         ComputeOutput, CudaGraphMetrics, DecodeGraph, DecodeGraphs, Execution, GraphCacheStorage,
-        GraphData, SharedMoeGraph, SharedMoeLayerGraph,
+        GraphData, PackedGraph, PackedGraphData, PackedGraphKey, PackedGraphs, SharedMoeGraph,
+        SharedMoeLayerGraph,
     },
     kernels,
     mtp::{MtpState, MtpWeights},
@@ -167,7 +172,10 @@ pub struct Qwen3_5Engine<T: DType = bf16> {
     pub(super) workspaces: Arc<WorkspacePool<T>>,
     pub(super) mtp_workspaces: Arc<WorkspacePool<T>>,
     pub(super) graphs: Option<DecodeGraphs<T>>,
+    pub(super) packed_graphs: Option<PackedGraphs<T>>,
     pub(super) uploads: Arc<crate::runner::upload::UploadPool<u32>>,
+    pub(super) i32_uploads: Arc<crate::runner::upload::UploadPool<i32>>,
+    pub(super) u64_uploads: Arc<crate::runner::upload::UploadPool<u64>>,
     pub(super) readbacks: crate::runner::model::readback::ReadbackCache<f32>,
     pub(super) token_readbacks: crate::runner::model::readback::ReadbackCache<i32>,
     pub(super) state_readbacks: crate::runner::model::readback::ReadbackCache<u8>,
@@ -1046,7 +1054,7 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
             None
         };
         let workspaces = if mtp.is_some() {
-            Arc::new(WorkspacePool::with_max_idle(4))
+            Arc::new(WorkspacePool::with_max_idle(16))
         } else {
             Arc::default()
         };
@@ -1069,24 +1077,39 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
             owner: Arc::new(()),
             weight_bytes,
             workspaces,
-            mtp_workspaces: Arc::new(WorkspacePool::with_max_idle(4)),
+            mtp_workspaces: Arc::new(WorkspacePool::with_max_idle(16)),
             graphs: None,
+            packed_graphs: None,
             uploads: Arc::default(),
+            i32_uploads: Arc::default(),
+            u64_uploads: Arc::default(),
             readbacks: Default::default(),
             token_readbacks: Default::default(),
             state_readbacks: Default::default(),
         })
     }
 
-    /// Capture and replay single-token pooled decode; prefill remains eager.
+    /// Capture and replay single-token pooled decode and fixed-shape packed batches;
+    /// variable-length prefill remains eager.
     pub fn with_cuda_graphs(mut self) -> Self {
         self.graphs = Some(DecodeGraphs::default());
+        self.packed_graphs = Some(PackedGraphs::default());
         self
     }
     pub fn cuda_graph_metrics(&self) -> CudaGraphMetrics {
-        self.graphs
+        let single = self
+            .graphs
             .as_ref()
-            .map_or_else(Default::default, DecodeGraphs::metrics)
+            .map_or_else(Default::default, DecodeGraphs::metrics);
+        let packed = self
+            .packed_graphs
+            .as_ref()
+            .map_or_else(Default::default, PackedGraphs::metrics);
+        CudaGraphMetrics {
+            captures: single.captures + packed.captures,
+            replays: single.replays + packed.replays,
+            cached_graphs: single.cached_graphs + packed.cached_graphs,
+        }
     }
 
     pub fn workspace_metrics(&self) -> WorkspaceMetrics {
@@ -2125,20 +2148,48 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                         .grid((rows as u32, 1, 1))
                         .execute(exec)?;
                     }
+                    let grouped_plan = if rows > 1
+                        && T::DTYPE == bf16::DTYPE
+                        && layer.gate_up.dense().is_some()
+                        && layer.down.dense().is_some()
+                    {
+                        Some(build_grouped_moe_plan(
+                            scratch,
+                            &selected,
+                            c.num_experts,
+                            exec,
+                        )?)
+                    } else {
+                        None
+                    };
                     let mut gu = scratch.activation(&[rows * top, 2 * i], exec)?;
                     {
                         let _range = ScopedRange::new(c"qwen3_5.moe.expert.gate_up");
-                        expert_project(
-                            scratch,
-                            &mut gu,
-                            &n,
-                            qn_moe.as_ref(),
-                            layer.gate_up.clone(),
-                            &selected,
-                            top,
-                            self.expert_offset(),
-                            exec,
-                        )?;
+                        if let (Some(plan), Some(dense_w)) =
+                            (grouped_plan.as_ref(), layer.gate_up.dense())
+                        {
+                            expert_project_grouped(
+                                &mut gu,
+                                &n,
+                                dense_w.clone(),
+                                plan,
+                                top,
+                                self.expert_offset(),
+                                exec,
+                            )?;
+                        } else {
+                            expert_project(
+                                scratch,
+                                &mut gu,
+                                &n,
+                                qn_moe.as_ref(),
+                                layer.gate_up.clone(),
+                                &selected,
+                                top,
+                                self.expert_offset(),
+                                exec,
+                            )?;
+                        }
                     }
                     let mut activated = scratch.activation(&[rows * top, i], exec)?;
                     {
@@ -2153,17 +2204,31 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                     let mut routed = scratch.activation(&[rows * top, h], exec)?;
                     {
                         let _range = ScopedRange::new(c"qwen3_5.moe.expert.down");
-                        expert_project(
-                            scratch,
-                            &mut routed,
-                            &activated,
-                            None,
-                            layer.down.clone(),
-                            &selected,
-                            1,
-                            self.expert_offset(),
-                            exec,
-                        )?;
+                        if let (Some(plan), Some(dense_w)) =
+                            (grouped_plan.as_ref(), layer.down.dense())
+                        {
+                            expert_project_grouped(
+                                &mut routed,
+                                &activated,
+                                dense_w.clone(),
+                                plan,
+                                1,
+                                self.expert_offset(),
+                                exec,
+                            )?;
+                        } else {
+                            expert_project(
+                                scratch,
+                                &mut routed,
+                                &activated,
+                                None,
+                                layer.down.clone(),
+                                &selected,
+                                1,
+                                self.expert_offset(),
+                                exec,
+                            )?;
+                        }
                     }
                     Ok((routed, scores))
                 })()
@@ -2205,14 +2270,32 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                         layer.shared_up.dense(),
                     ) {
                         let _range = ScopedRange::new(c"qwen3_5.moe.shared.gate_up_swiglu");
-                        kernels::shared_gate_up_vector(
-                            (&mut shared_act).partition([1, 4]),
-                            &*n,
-                            sg.clone(),
-                            su.clone(),
-                        )
-                        .generics(vec![T::DTYPE.to_string(), h.to_string()])
-                        .execute(exec)?;
+                        if rows == 1 {
+                            kernels::shared_gate_up_vector(
+                                (&mut shared_act).partition([1, 4]),
+                                &*n,
+                                sg.clone(),
+                                su.clone(),
+                            )
+                            .generics(vec![T::DTYPE.to_string(), h.to_string()])
+                            .execute(exec)?;
+                        } else {
+                            kernels::shared_gate_up_mma(
+                                (&mut shared_act)
+                                    .partition([LINEAR_TILE_ROWS, LINEAR_TILE_COLUMNS]),
+                                &*n,
+                                sg.clone(),
+                                su.clone(),
+                            )
+                            .generics(vec![
+                                T::DTYPE.to_string(),
+                                h.to_string(),
+                                LINEAR_TILE_ROWS.to_string(),
+                                LINEAR_TILE_COLUMNS.to_string(),
+                                LINEAR_TILE_REDUCTION.to_string(),
+                            ])
+                            .execute(exec)?;
+                        }
                     } else {
                         let gate = linear_with_prequant(
                             scratch,
@@ -2322,7 +2405,7 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
         let mut token = scratch.integer(&[rows], exec)?;
         {
             let _range = ScopedRange::new(c"qwen3_5.argmax.blocks");
-            shared::argmax_blocks(
+            kernels::argmax_blocks_checked(
                 (&mut maxima).partition([1, 1]),
                 (&mut indices).partition([1, 1]),
                 &*logits,
@@ -2333,7 +2416,7 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
         }
         {
             let _range = ScopedRange::new(c"qwen3_5.argmax.final");
-            shared::argmax_final(
+            kernels::argmax_final_checked(
                 (&mut token).partition([1]),
                 &*maxima,
                 &*indices,
@@ -2359,7 +2442,6 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
         let c = &self.local_config.text_config;
         let global = &self.config.text_config;
         let rows = x.shape()[0] as usize;
-        let h = c.hidden_size;
         let Mixer::Attention(w) = &layer.mixer else {
             anyhow::bail!("expected FullAttention layer for MTP");
         };
@@ -2466,7 +2548,147 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
         let mixed = self.mixer_output(scratch, &*attended, w.out.clone(), exec)?;
         add(residual, &**x, &*mixed, exec)?;
 
-        // MoE block (routed + shared).
+        self.run_eager_moe_block(scratch, x, residual, layer, exec)
+    }
+
+    /// Execute one packed multi-request MTP Full-Attention + MoE layer using
+    /// per-request `MtpState` KV pointers (`mtp_kv_ptrs[2 * req + 0/1]`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn run_packed_mtp_attention_moe_layer(
+        &self,
+        scratch: &mut Scratch<T>,
+        x: &mut ScratchTensor<T, T>,
+        residual: &mut ScratchTensor<T, T>,
+        layer: &Layer<T>,
+        mtp_kv_ptrs: &Tensor<u64>,
+        row_req: &Tensor<i32>,
+        row_positions: &Tensor<i32>,
+        exec: &ExecutionContext,
+    ) -> Result<()> {
+        let c = &self.local_config.text_config;
+        let global = &self.config.text_config;
+        let rows = x.shape()[0] as usize;
+        let kv_width = c.num_key_value_heads * ATTENTION_HEAD_DIM;
+        let Mixer::Attention(w) = &layer.mixer else {
+            anyhow::bail!("expected FullAttention layer for packed MTP");
+        };
+
+        let n = normalize(scratch, &**x, layer.input_norm.clone(), c.rms_norm_eps, exec)?;
+        let qn = if w.q.is_fp8() || w.k.is_fp8() || w.v.is_fp8() {
+            Some(quantize_input_1x128(scratch, &n, exec)?)
+        } else {
+            None
+        };
+        let qg = self.mixer_projection(
+            scratch,
+            &n,
+            qn.as_ref(),
+            w.q.clone(),
+            global.num_attention_heads * GATED_QUERY_HEAD_DIM,
+            exec,
+        )?;
+        let raw_k = self.mixer_projection(
+            scratch,
+            &n,
+            qn.as_ref(),
+            w.k.clone(),
+            global.num_key_value_heads * ATTENTION_HEAD_DIM,
+            exec,
+        )?;
+        let raw_v = self.mixer_projection(
+            scratch,
+            &n,
+            qn.as_ref(),
+            w.v.clone(),
+            global.num_key_value_heads * ATTENTION_HEAD_DIM,
+            exec,
+        )?;
+        drop(qn);
+
+        let mut q =
+            scratch.activation(&[rows, c.num_attention_heads * ATTENTION_HEAD_DIM], exec)?;
+        {
+            let out = retained_pointer(&mut q, exec)?;
+            kernels::qk_packed(
+                out,
+                &*qg,
+                w.q_norm.clone(),
+                self.frequencies.clone(),
+                c.rms_norm_eps,
+                row_positions,
+                c.num_attention_heads as i32,
+            )
+            .generics(vec![
+                T::DTYPE.to_string(),
+                ATTENTION_HEAD_DIM.to_string(),
+                ROTARY_DIM.to_string(),
+                "true".into(),
+            ])
+            .grid((rows as u32, c.num_attention_heads as u32, 1))
+            .execute(exec)?;
+        }
+        let mut rotated_k = scratch.activation(&[rows, kv_width], exec)?;
+        {
+            let out = retained_pointer(&mut rotated_k, exec)?;
+            kernels::qk_packed(
+                out,
+                &*raw_k,
+                w.k_norm.clone(),
+                self.frequencies.clone(),
+                c.rms_norm_eps,
+                row_positions,
+                c.num_key_value_heads as i32,
+            )
+            .generics(vec![
+                T::DTYPE.to_string(),
+                ATTENTION_HEAD_DIM.to_string(),
+                ROTARY_DIM.to_string(),
+                "false".into(),
+            ])
+            .grid((rows as u32, c.num_key_value_heads as u32, 1))
+            .execute(exec)?;
+        }
+        kernels::cache_store_mtp_packed(mtp_kv_ptrs, &*rotated_k, &*raw_v, row_req, row_positions)
+            .generics(vec![T::DTYPE.to_string(), ATTENTION_HEAD_DIM.to_string()])
+            .grid((rows as u32, c.num_key_value_heads as u32, 1))
+            .execute(exec)?;
+        let mut attended =
+            scratch.activation(&[rows, c.num_attention_heads * ATTENTION_HEAD_DIM], exec)?;
+        kernels::gqa_attention_mtp_packed(
+            (&mut attended).partition([1, ATTENTION_HEAD_DIM]),
+            &*q,
+            mtp_kv_ptrs,
+            kv_width as i32,
+            &*qg,
+            row_req,
+            row_positions,
+        )
+        .generics(vec![
+            T::DTYPE.to_string(),
+            ATTENTION_HEAD_DIM.to_string(),
+            c.num_attention_heads.to_string(),
+            c.num_key_value_heads.to_string(),
+            "32".into(),
+        ])
+        .execute(exec)?;
+        let mixed = self.mixer_output(scratch, &*attended, w.out.clone(), exec)?;
+        add(residual, &**x, &*mixed, exec)?;
+
+        // MoE block (identical to single-request eager layer).
+        self.run_eager_moe_block(scratch, x, residual, layer, exec)
+    }
+
+    unsafe fn run_eager_moe_block(
+        &self,
+        scratch: &mut Scratch<T>,
+        x: &mut ScratchTensor<T, T>,
+        residual: &mut ScratchTensor<T, T>,
+        layer: &Layer<T>,
+        exec: &ExecutionContext,
+    ) -> Result<()> {
+        let c = &self.local_config.text_config;
+        let rows = x.shape()[0] as usize;
+        let h = c.hidden_size;
         let n = normalize(
             scratch,
             &**residual,
@@ -2499,37 +2721,79 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
         ])
         .grid((rows as u32, 1, 1))
         .execute(exec)?;
+        let grouped_plan = if rows > 1
+            && T::DTYPE == bf16::DTYPE
+            && layer.gate_up.dense().is_some()
+            && layer.down.dense().is_some()
+        {
+            Some(build_grouped_moe_plan(
+                scratch,
+                &selected,
+                c.num_experts,
+                exec,
+            )?)
+        } else {
+            None
+        };
         let mut gu = scratch.activation(&[rows * top, 2 * i], exec)?;
-        expert_project(
-            scratch,
-            &mut gu,
-            &n,
-            qn_moe.as_ref(),
-            layer.gate_up.clone(),
-            &selected,
-            top,
-            self.expert_offset(),
-            exec,
-        )?;
+        if let (Some(plan), Some(dense_w)) = (grouped_plan.as_ref(), layer.gate_up.dense()) {
+            expert_project_grouped(
+                &mut gu,
+                &n,
+                dense_w.clone(),
+                plan,
+                top,
+                self.expert_offset(),
+                exec,
+            )?;
+        } else {
+            expert_project(
+                scratch,
+                &mut gu,
+                &n,
+                qn_moe.as_ref(),
+                layer.gate_up.clone(),
+                &selected,
+                top,
+                self.expert_offset(),
+                exec,
+            )?;
+        }
         let mut activated = scratch.activation(&[rows * top, i], exec)?;
-        kernels::expert_swiglu(
-            (&mut activated).partition([1, POINTWISE_COLUMNS]),
-            &*gu,
-        )
-        .generics(vec![T::DTYPE.to_string(), i.to_string()])
-        .execute(exec)?;
+        kernels::expert_swiglu((&mut activated).partition([1, POINTWISE_COLUMNS]), &*gu)
+            .generics(vec![T::DTYPE.to_string(), i.to_string()])
+            .execute(exec)?;
         let mut routed = scratch.activation(&[rows * top, h], exec)?;
-        expert_project(
-            scratch,
-            &mut routed,
-            &activated,
-            None,
-            layer.down.clone(),
-            &selected,
-            1,
-            self.expert_offset(),
-            exec,
-        )?;
+        if let (Some(plan), Some(dense_w)) = (grouped_plan.as_ref(), layer.down.dense()) {
+            expert_project_grouped(
+                &mut routed,
+                &activated,
+                dense_w.clone(),
+                plan,
+                1,
+                self.expert_offset(),
+                exec,
+            )?;
+        } else {
+            expert_project(
+                scratch,
+                &mut routed,
+                &activated,
+                None,
+                layer.down.clone(),
+                &selected,
+                1,
+                self.expert_offset(),
+                exec,
+            )?;
+        }
+        if self.partition.ep_size > 1 {
+            self.expert_collective.as_ref().unwrap().all_reduce(
+                self.partition.expert_rank(),
+                &mut routed,
+                exec,
+            )?;
+        }
         let mut shared_act =
             scratch.activation(&[rows, c.shared_expert_intermediate_size], exec)?;
         if let (true, Some(sg), Some(su)) = (
@@ -2537,14 +2801,31 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
             layer.shared_gate.dense(),
             layer.shared_up.dense(),
         ) {
-            kernels::shared_gate_up_vector(
-                (&mut shared_act).partition([1, 4]),
-                &*n,
-                sg.clone(),
-                su.clone(),
-            )
-            .generics(vec![T::DTYPE.to_string(), h.to_string()])
-            .execute(exec)?;
+            if rows == 1 {
+                kernels::shared_gate_up_vector(
+                    (&mut shared_act).partition([1, 4]),
+                    &*n,
+                    sg.clone(),
+                    su.clone(),
+                )
+                .generics(vec![T::DTYPE.to_string(), h.to_string()])
+                .execute(exec)?;
+            } else {
+                kernels::shared_gate_up_mma(
+                    (&mut shared_act).partition([LINEAR_TILE_ROWS, LINEAR_TILE_COLUMNS]),
+                    &*n,
+                    sg.clone(),
+                    su.clone(),
+                )
+                .generics(vec![
+                    T::DTYPE.to_string(),
+                    h.to_string(),
+                    LINEAR_TILE_ROWS.to_string(),
+                    LINEAR_TILE_COLUMNS.to_string(),
+                    LINEAR_TILE_REDUCTION.to_string(),
+                ])
+                .execute(exec)?;
+            }
         } else {
             let gate = linear_with_prequant(
                 scratch,
@@ -2585,6 +2866,889 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
         Ok(())
     }
 
+    /// Packed multi-request 40-layer forward over `B >= 1` ragged pooled sessions.
+    ///
+    /// - Shares every dense projection, MoE expert GEMM, RMSNorm, LM head, and
+    ///   argmax across all `total_rows = sum_b len_b` tokens in one GPU pass.
+    /// - When `gdn_snapshots` is `None`: updates each request's live GDN state in place.
+    /// - When `gdn_snapshots` is `Some`: runs non-destructive `VERIFY = true` GDN kernels
+    ///   writing per-step states into each request's `GdnVerifySnapshots`.
+    pub(super) unsafe fn compute_packed(
+        &self,
+        ids: &Tensor<u32>,
+        views: &mut [Qwen3_5ExecutionView<'_, T>],
+        mut gdn_snapshots: Option<&mut [&mut GdnVerifySnapshots<T>]>,
+        head_mode: HeadMode,
+        exec: &ExecutionContext,
+    ) -> Result<(Tensor<f32>, Tensor<i32>, Option<Tensor<T>>)> {
+        let _range = ScopedRange::new(c"qwen3_5.compute_packed");
+        let b = views.len();
+        let rows = ids.shape()[0] as usize;
+        ensure!(b > 0 && rows > 0, "packed batch must be non-empty");
+        let is_verify = gdn_snapshots.is_some();
+        if let Some(snaps) = gdn_snapshots.as_ref() {
+            ensure!(
+                snaps.len() == b,
+                "GDN snapshot slice length {} differs from batch size {b}",
+                snaps.len()
+            );
+        }
+
+        let tag = (((head_mode as u32) + 4) << 16) | (b as u32);
+        let mut scratch = self.workspaces.acquire_tagged(rows, tag, exec)?;
+        scratch.retain(exec)?;
+        scratch.reset();
+
+        // Build per-request offsets and per-row position / slot-table metadata.
+        let mut req_offsets = Vec::with_capacity(b + 1);
+        let mut last_row_indices = Vec::with_capacity(b);
+        let mut row_positions = Vec::with_capacity(rows);
+        let mut row_table_offsets = Vec::with_capacity(rows);
+        let mut cursor = 0usize;
+        for view in views.iter() {
+            let len = view.len();
+            let start_pos = view.start_pos();
+            req_offsets.push(cursor as i32);
+            for offset in 0..len {
+                row_positions.push((start_pos + offset) as i32);
+            }
+            cursor += len;
+            last_row_indices.push((cursor - 1) as i32);
+        }
+        ensure!(
+            cursor == rows,
+            "packed token count {rows} differs from sum of view lengths {cursor}"
+        );
+        req_offsets.push(cursor as i32);
+
+        // Collect all Delta live/snapshot pointers and shared pooled Attention backing buffers.
+        let num_delta = self
+            .layers
+            .iter()
+            .filter(|l| matches!(l.mixer, Mixer::Delta(_)))
+            .count();
+        let mut delta_live_ptrs = Vec::with_capacity(num_delta * b * 2);
+        let mut delta_snap_ptrs = if is_verify {
+            Vec::with_capacity(num_delta * b * 2)
+        } else {
+            Vec::new()
+        };
+        let mut attn_backing: Vec<(Arc<Tensor<T>>, Arc<Tensor<T>>, DevicePointer<i32>)> =
+            Vec::new();
+        let mut first_attn_table_offsets = Vec::with_capacity(b);
+
+        let mut delta_idx = 0usize;
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            match &layer.mixer {
+                Mixer::Delta(_) => {
+                    for (req_idx, view) in views.iter_mut().enumerate() {
+                        let d = view.delta(layer_idx)?;
+                        ensure!(
+                            d.conv.cu_deviceptr() % 16 == 0
+                                && d.recurrent.cu_deviceptr() % 16 == 0,
+                            "packed GDN live state must be 16-byte aligned"
+                        );
+                        delta_live_ptrs.push(d.conv.cu_deviceptr());
+                        delta_live_ptrs.push(d.recurrent.cu_deviceptr());
+                        if let Some(snaps) = gdn_snapshots.as_deref_mut() {
+                            let sp = snaps[req_idx].layer_ptrs(delta_idx, view.len(), exec)?;
+                            ensure!(
+                                sp.conv.cu_deviceptr() % 16 == 0
+                                    && sp.recurrent.cu_deviceptr() % 16 == 0,
+                                "packed GDN snapshot state must be 16-byte aligned"
+                            );
+                            delta_snap_ptrs.push(sp.conv.cu_deviceptr());
+                            delta_snap_ptrs.push(sp.recurrent.cu_deviceptr());
+                        }
+                    }
+                    delta_idx += 1;
+                }
+                Mixer::Attention(_) => {
+                    let mut layer_kv: Option<(
+                        Arc<Tensor<T>>,
+                        Arc<Tensor<T>>,
+                        DevicePointer<i32>,
+                    )> = None;
+                    for (req_idx, view) in views.iter_mut().enumerate() {
+                        let info = view.pooled_attention_info(layer_idx)?;
+                        if attn_backing.is_empty() {
+                            first_attn_table_offsets.push(info.table_offset);
+                        } else {
+                            ensure!(
+                                first_attn_table_offsets[req_idx] == info.table_offset,
+                                "request {req_idx} slot-table offset mismatch across layers"
+                            );
+                        }
+                        if let Some((ref k0, ref v0, t0)) = layer_kv {
+                            ensure!(
+                                Arc::ptr_eq(k0, &info.k)
+                                    && Arc::ptr_eq(v0, &info.v)
+                                    && t0.cu_deviceptr() == info.table.cu_deviceptr(),
+                                "packed batch requests must share one KVPool"
+                            );
+                        } else {
+                            layer_kv = Some((info.k, info.v, info.table));
+                        }
+                    }
+                    attn_backing.push(layer_kv.unwrap());
+                }
+            }
+        }
+        for (req_idx, view) in views.iter().enumerate() {
+            let t_off = first_attn_table_offsets
+                .get(req_idx)
+                .copied()
+                .unwrap_or(0) as i32;
+            for _ in 0..view.len() {
+                row_table_offsets.push(t_off);
+            }
+        }
+
+        let req_offsets_t = self.i32_uploads.upload_iter(req_offsets, exec)?;
+        let last_row_indices_t = self.i32_uploads.upload_iter(last_row_indices, exec)?;
+        let row_positions_t = self.i32_uploads.upload_iter(row_positions, exec)?;
+        let row_table_offsets_t = self.i32_uploads.upload_iter(row_table_offsets, exec)?;
+        let delta_live_t = self.u64_uploads.upload_iter(delta_live_ptrs, exec)?;
+        let delta_snap_t = if is_verify {
+            self.u64_uploads.upload_iter(delta_snap_ptrs, exec)?
+        } else {
+            delta_live_t.clone()
+        };
+
+        self.compute_packed_core(
+            ids,
+            &*req_offsets_t,
+            &*last_row_indices_t,
+            &*row_positions_t,
+            &*row_table_offsets_t,
+            &*delta_live_t,
+            &*delta_snap_t,
+            &attn_backing,
+            b,
+            is_verify,
+            head_mode,
+            &mut scratch,
+            exec,
+        )
+    }
+
+    /// Capture or reuse a fixed-shape packed CUDA Graph for `B > 1` uniform-width steps
+    /// (both `K = 0` packed decode with `rows == B` and `K >= 1` packed verify with `rows == B * M`).
+    pub(super) fn prepare_packed_graph(
+        &self,
+        first_kv: &crate::runner::kv_pool::KVContext<Qwen3_5StatePool<T>>,
+        batch_size: usize,
+        rows: usize,
+        head_mode: HeadMode,
+        is_verify: bool,
+    ) -> Result<Option<Arc<PackedGraph<T>>>> {
+        let Some(graphs) = &self.packed_graphs else {
+            return Ok(None);
+        };
+        if batch_size <= 1
+            || rows < batch_size
+            || rows % batch_size != 0
+            || first_kv.ready_len() == 0
+            || self.partition.size > 1
+            || self.partition.ep_size > 1
+        {
+            return Ok(None);
+        }
+        let num_attn = self
+            .config
+            .text_config
+            .layer_types
+            .iter()
+            .filter(|&&kind| kind == Qwen3_5LayerType::FullAttention)
+            .count();
+        ensure!(num_attn > 0, "packed graph requires at least one FullAttention layer");
+        let view0 = first_kv.read_view(0)?;
+        // SAFETY: retain pool backing storage only; each replay grants live write views.
+        let table = unsafe { view0.tensors().2.clone() };
+        let key = PackedGraphKey {
+            pool_key: Arc::as_ptr(&table) as usize,
+            batch_size,
+            rows,
+            head_mode: head_mode as u8,
+            is_verify,
+        };
+        Ok(Some(graphs.acquire(key, || {
+            let _capture = ScopedRange::new(c"qwen3_5.packed.graph_capture");
+            let mut layers = Vec::with_capacity(num_attn);
+            for index in 0..num_attn {
+                let view = first_kv.read_view(index)?;
+                let (k, v, _) = unsafe { view.tensors() };
+                layers.push((k.clone(), v.clone()));
+            }
+            let cache = GraphCacheStorage { layers, table };
+            let c = &self.local_config.text_config;
+            ensure!(
+                cache.table.context().cu_ctx() == self.embedding.context().cu_ctx()
+                    && cache.layers.iter().all(|(k, v)| k.shape() == v.shape()
+                        && k.shape()[1] as usize == c.num_key_value_heads * ATTENTION_HEAD_DIM),
+                "packed graph KV geometry or CUDA context mismatch"
+            );
+            let num_delta = self
+                .layers
+                .iter()
+                .filter(|l| matches!(l.mixer, Mixer::Delta(_)))
+                .count();
+            let steps_per_req = rows / batch_size;
+            let conv_channels = c.linear_num_key_heads * GDN_QK_CHANNELS_PER_HEAD
+                + c.linear_num_value_heads * GDN_VALUE_HEAD_DIM;
+            let stream = self.embedding.context().new_stream()?;
+            let tag = (((head_mode as u32) + 8) << 16) | (batch_size as u32);
+            let (data, warm, mut scratch, _warm_holders) = with_context(|exec| {
+                value((|| -> Result<_> {
+                    unsafe {
+                        let mut warm_live_ptrs = Vec::with_capacity(num_delta * batch_size * 2);
+                        let mut warm_snap_ptrs = Vec::with_capacity(num_delta * batch_size * 2);
+                        let mut warm_conv = Vec::with_capacity(num_delta);
+                        let mut warm_rec = Vec::with_capacity(num_delta);
+                        let mut warm_snap_conv = Vec::new();
+                        let mut warm_snap_rec = Vec::new();
+                        for _ in 0..num_delta {
+                            let cv = api::zeros::<T>(&[CONV_HISTORY_LEN, conv_channels])
+                                .execute(exec)?;
+                            let st = api::zeros::<f32>(&[
+                                c.linear_num_value_heads * GDN_KEY_HEAD_DIM,
+                                GDN_VALUE_HEAD_DIM,
+                            ])
+                            .execute(exec)?;
+                            let cv_ptr = cv.device_pointer().cu_deviceptr();
+                            let st_ptr = st.device_pointer().cu_deviceptr();
+                            for _ in 0..batch_size {
+                                warm_live_ptrs.push(cv_ptr);
+                                warm_live_ptrs.push(st_ptr);
+                            }
+                            warm_conv.push(cv);
+                            warm_rec.push(st);
+                            if is_verify {
+                                let scv = api::zeros::<T>(&[
+                                    steps_per_req * CONV_HISTORY_LEN,
+                                    conv_channels,
+                                ])
+                                .execute(exec)?;
+                                let sst = api::zeros::<f32>(&[
+                                    steps_per_req * c.linear_num_value_heads * GDN_KEY_HEAD_DIM,
+                                    GDN_VALUE_HEAD_DIM,
+                                ])
+                                .execute(exec)?;
+                                let scv_ptr = scv.device_pointer().cu_deviceptr();
+                                let sst_ptr = sst.device_pointer().cu_deviceptr();
+                                for _ in 0..batch_size {
+                                    warm_snap_ptrs.push(scv_ptr);
+                                    warm_snap_ptrs.push(sst_ptr);
+                                }
+                                warm_snap_conv.push(scv);
+                                warm_snap_rec.push(sst);
+                            }
+                        }
+                        if !is_verify {
+                            warm_snap_ptrs.push(0);
+                        }
+                        let mut warm_req_offsets = Vec::with_capacity(batch_size + 1);
+                        let mut warm_last_rows = Vec::with_capacity(batch_size);
+                        let mut warm_positions = Vec::with_capacity(rows);
+                        for b_idx in 0..batch_size {
+                            warm_req_offsets.push((b_idx * steps_per_req) as i32);
+                            for s in 0..steps_per_req {
+                                warm_positions.push(s as i32);
+                            }
+                            warm_last_rows.push(((b_idx + 1) * steps_per_req - 1) as i32);
+                        }
+                        warm_req_offsets.push(rows as i32);
+                        let kv_shape: Vec<usize> = cache.layers[0]
+                            .0
+                            .shape()
+                            .iter()
+                            .map(|&n| n as usize)
+                            .collect();
+                        let wk = Arc::new(api::zeros::<T>(&kv_shape).execute(exec)?);
+                        let wv = Arc::new(api::zeros::<T>(&kv_shape).execute(exec)?);
+                        let table_shape: Vec<usize> =
+                            cache.table.shape().iter().map(|&n| n as usize).collect();
+                        let warm_table = Arc::new(api::zeros::<i32>(&table_shape).execute(exec)?);
+                        let warm = PackedGraphData {
+                            ids: api::copy_host_vec_to_device(&Arc::new(vec![1u32; rows]))
+                                .execute(exec)?,
+                            req_offsets: api::copy_host_vec_to_device(&Arc::new(
+                                warm_req_offsets.clone(),
+                            ))
+                            .execute(exec)?,
+                            last_row_indices: api::copy_host_vec_to_device(&Arc::new(
+                                warm_last_rows.clone(),
+                            ))
+                            .execute(exec)?,
+                            row_positions: api::copy_host_vec_to_device(&Arc::new(
+                                warm_positions.clone(),
+                            ))
+                            .execute(exec)?,
+                            row_table_offsets: api::zeros::<i32>(&[rows]).execute(exec)?,
+                            delta_live_ptrs: api::copy_host_vec_to_device(&Arc::new(
+                                warm_live_ptrs.clone(),
+                            ))
+                            .execute(exec)?,
+                            delta_snap_ptrs: api::copy_host_vec_to_device(&Arc::new(
+                                warm_snap_ptrs.clone(),
+                            ))
+                            .execute(exec)?,
+                            cache: GraphCacheStorage {
+                                layers: (0..num_attn).map(|_| (wk.clone(), wv.clone())).collect(),
+                                table: warm_table,
+                            },
+                        };
+                        let data = PackedGraphData {
+                            ids: api::zeros::<u32>(&[rows]).execute(exec)?,
+                            req_offsets: api::copy_host_vec_to_device(&Arc::new(warm_req_offsets))
+                                .execute(exec)?,
+                            last_row_indices: api::copy_host_vec_to_device(&Arc::new(
+                                warm_last_rows,
+                            ))
+                            .execute(exec)?,
+                            row_positions: api::copy_host_vec_to_device(&Arc::new(warm_positions))
+                                .execute(exec)?,
+                            row_table_offsets: api::zeros::<i32>(&[rows]).execute(exec)?,
+                            delta_live_ptrs: api::copy_host_vec_to_device(&Arc::new(
+                                warm_live_ptrs,
+                            ))
+                            .execute(exec)?,
+                            delta_snap_ptrs: api::copy_host_vec_to_device(&Arc::new(
+                                warm_snap_ptrs,
+                            ))
+                            .execute(exec)?,
+                            cache,
+                        };
+                        let scratch = self.workspaces.acquire_tagged(rows, tag, exec)?;
+                        Ok((
+                            data,
+                            warm,
+                            scratch,
+                            (warm_conv, warm_rec, warm_snap_conv, warm_snap_rec),
+                        ))
+                    }
+                })())
+            })
+            .sync_on(&stream)??;
+
+            let warm_attn: Vec<(Arc<Tensor<T>>, Arc<Tensor<T>>, DevicePointer<i32>)> = warm
+                .cache
+                .layers
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone(), warm.cache.table.device_pointer()))
+                .collect();
+            with_context(|exec| {
+                value((|| -> Result<_> {
+                    unsafe {
+                        scratch.retain(exec)?;
+                        scratch.reset();
+                        self.compute_packed_core(
+                            &warm.ids,
+                            &warm.req_offsets,
+                            &warm.last_row_indices,
+                            &warm.row_positions,
+                            &warm.row_table_offsets,
+                            &warm.delta_live_ptrs,
+                            if is_verify {
+                                &warm.delta_snap_ptrs
+                            } else {
+                                &warm.delta_live_ptrs
+                            },
+                            &warm_attn,
+                            batch_size,
+                            is_verify,
+                            head_mode,
+                            &mut scratch,
+                            exec,
+                        )
+                    }
+                })())
+            })
+            .sync_on(&stream)??;
+
+            let real_attn: Vec<(Arc<Tensor<T>>, Arc<Tensor<T>>, DevicePointer<i32>)> = data
+                .cache
+                .layers
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone(), data.cache.table.device_pointer()))
+                .collect();
+            let mut graph = cuda_async::cuda_graph::CudaGraph::capture(
+                stream.clone(),
+                with_context(|exec| {
+                    value((|| -> Result<_> {
+                        unsafe {
+                            scratch.retain(exec)?;
+                            scratch.reset();
+                            self.compute_packed_core(
+                                &data.ids,
+                                &data.req_offsets,
+                                &data.last_row_indices,
+                                &data.row_positions,
+                                &data.row_table_offsets,
+                                &data.delta_live_ptrs,
+                                if is_verify {
+                                    &data.delta_snap_ptrs
+                                } else {
+                                    &data.delta_live_ptrs
+                                },
+                                &real_attn,
+                                batch_size,
+                                is_verify,
+                                head_mode,
+                                &mut scratch,
+                                exec,
+                            )
+                        }
+                    })())
+                }),
+            )?;
+            let (_logits, token, hidden) = graph.take_output().expect("captured packed output")?;
+            let token = unsafe { token.into_shared_alias() };
+            let hidden = hidden.map(|h| unsafe { h.into_shared_alias() });
+            let ctx = self.embedding.context();
+            Ok(PackedGraph {
+                key,
+                host_ids: cutile::cuda_core::PinnedHostBuffer::zeroed(ctx, data.ids.size())?,
+                host_req_offsets: cutile::cuda_core::PinnedHostBuffer::zeroed(
+                    ctx,
+                    data.req_offsets.size(),
+                )?,
+                host_last_row_indices: cutile::cuda_core::PinnedHostBuffer::zeroed(
+                    ctx,
+                    data.last_row_indices.size(),
+                )?,
+                host_row_positions: cutile::cuda_core::PinnedHostBuffer::zeroed(
+                    ctx,
+                    data.row_positions.size(),
+                )?,
+                host_row_table_offsets: cutile::cuda_core::PinnedHostBuffer::zeroed(
+                    ctx,
+                    data.row_table_offsets.size(),
+                )?,
+                host_delta_live_ptrs: cutile::cuda_core::PinnedHostBuffer::zeroed(
+                    ctx,
+                    data.delta_live_ptrs.size(),
+                )?,
+                host_delta_snap_ptrs: cutile::cuda_core::PinnedHostBuffer::zeroed(
+                    ctx,
+                    data.delta_snap_ptrs.size(),
+                )?,
+                data,
+                graph,
+                token,
+                hidden,
+            })
+        })?))
+    }
+
+    /// Replay a captured `PackedGraph<T>` with live request views and optional GDN snapshots.
+    pub(super) unsafe fn replay_packed_graph(
+        &self,
+        graph: &Arc<PackedGraph<T>>,
+        ids_host: &[u32],
+        views: &mut [Qwen3_5ExecutionView<'_, T>],
+        mut gdn_snapshots: Option<&mut [&mut GdnVerifySnapshots<T>]>,
+        exec: &ExecutionContext,
+    ) -> Result<(Arc<Tensor<i32>>, Option<Arc<Tensor<T>>>)> {
+        let _range = ScopedRange::new(c"qwen3_5.packed.graph_replay");
+        let b = views.len();
+        let rows = ids_host.len();
+        let is_verify = gdn_snapshots.is_some();
+        ensure!(
+            b == graph.key.batch_size
+                && rows == graph.key.rows
+                && is_verify == graph.key.is_verify,
+            "packed graph replay shape mismatch"
+        );
+        let mut req_offsets = Vec::with_capacity(b + 1);
+        let mut last_row_indices = Vec::with_capacity(b);
+        let mut row_positions = Vec::with_capacity(rows);
+        let mut row_table_offsets = Vec::with_capacity(rows);
+        let mut cursor = 0usize;
+        for view in views.iter() {
+            let len = view.len();
+            let start_pos = view.start_pos();
+            req_offsets.push(cursor as i32);
+            for offset in 0..len {
+                row_positions.push((start_pos + offset) as i32);
+            }
+            cursor += len;
+            last_row_indices.push((cursor - 1) as i32);
+        }
+        req_offsets.push(cursor as i32);
+
+        let num_delta = self
+            .layers
+            .iter()
+            .filter(|l| matches!(l.mixer, Mixer::Delta(_)))
+            .count();
+        let mut delta_live_ptrs = Vec::with_capacity(num_delta * b * 2);
+        let mut delta_snap_ptrs = if is_verify {
+            Vec::with_capacity(num_delta * b * 2)
+        } else {
+            vec![0u64]
+        };
+        let mut first_attn_table_offsets = Vec::with_capacity(b);
+        let mut seen_attn = false;
+        let mut delta_idx = 0usize;
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            match &layer.mixer {
+                Mixer::Delta(_) => {
+                    for (req_idx, view) in views.iter_mut().enumerate() {
+                        let d = view.delta(layer_idx)?;
+                        delta_live_ptrs.push(d.conv.cu_deviceptr());
+                        delta_live_ptrs.push(d.recurrent.cu_deviceptr());
+                        if let Some(snaps) = gdn_snapshots.as_deref_mut() {
+                            let sp = snaps[req_idx].layer_ptrs(delta_idx, view.len(), exec)?;
+                            delta_snap_ptrs.push(sp.conv.cu_deviceptr());
+                            delta_snap_ptrs.push(sp.recurrent.cu_deviceptr());
+                        }
+                    }
+                    delta_idx += 1;
+                }
+                Mixer::Attention(_) => {
+                    for view in views.iter_mut() {
+                        let info = view.pooled_attention_info(layer_idx)?;
+                        if !seen_attn {
+                            first_attn_table_offsets.push(info.table_offset);
+                        }
+                    }
+                    seen_attn = true;
+                }
+            }
+        }
+        for (req_idx, view) in views.iter().enumerate() {
+            let t_off = first_attn_table_offsets
+                .get(req_idx)
+                .copied()
+                .unwrap_or(0) as i32;
+            for _ in 0..view.len() {
+                row_table_offsets.push(t_off);
+            }
+        }
+
+        graph.replay(
+            ids_host,
+            &req_offsets,
+            &last_row_indices,
+            &row_positions,
+            &row_table_offsets,
+            &delta_live_ptrs,
+            &delta_snap_ptrs,
+            exec,
+        )?;
+        self.packed_graphs.as_ref().unwrap().replayed();
+        Ok((graph.token.clone(), graph.hidden.clone()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn compute_packed_core(
+        &self,
+        ids: &Tensor<u32>,
+        req_offsets_t: &Tensor<i32>,
+        last_row_indices_t: &Tensor<i32>,
+        row_positions_t: &Tensor<i32>,
+        row_table_offsets_t: &Tensor<i32>,
+        delta_live_t: &Tensor<u64>,
+        delta_snap_t: &Tensor<u64>,
+        attn_backing: &[(Arc<Tensor<T>>, Arc<Tensor<T>>, DevicePointer<i32>)],
+        b: usize,
+        is_verify: bool,
+        head_mode: HeadMode,
+        scratch: &mut Scratch<T>,
+        exec: &ExecutionContext,
+    ) -> Result<(Tensor<f32>, Tensor<i32>, Option<Tensor<T>>)> {
+        let c = &self.local_config.text_config;
+        let global = &self.config.text_config;
+        let rows = ids.shape()[0] as usize;
+        let h = c.hidden_size;
+
+        let mut x = scratch.activation(&[rows, h], exec)?;
+        {
+            let _range = ScopedRange::new(c"qwen3_5.embedding");
+            shared::embedding(
+                (&mut x).partition([1, SHARED_POINTWISE_COLUMNS]),
+                ids,
+                self.embedding.clone(),
+            )
+            .generics(vec![T::DTYPE.to_string()])
+            .execute(exec)?;
+        }
+        let mut residual = scratch.activation(&[rows, h], exec)?;
+        let mut cur_delta = 0usize;
+        let mut cur_attn = 0usize;
+        for (index, layer) in self.layers.iter().enumerate() {
+            let _layer = ScopedRange::new(&self.layer_ranges[index]);
+            scratch.layer(matches!(layer.mixer, Mixer::Delta(_)));
+            let n = normalize(scratch, &*x, layer.input_norm.clone(), c.rms_norm_eps, exec)?;
+            let mixed = match &layer.mixer {
+                Mixer::Delta(w) => {
+                    let _mixer = ScopedRange::new(c"qwen3_5.mixer.delta.packed");
+                    let layer_base = (cur_delta * b * 2) as i32;
+                    cur_delta += 1;
+                    let qn = if w.qkv.is_fp8() || w.z.is_fp8() {
+                        Some(quantize_input_1x128(scratch, &n, exec)?)
+                    } else {
+                        None
+                    };
+                    let qkv = self.mixer_projection(
+                        scratch,
+                        &n,
+                        qn.as_ref(),
+                        w.qkv.clone(),
+                        global.linear_num_key_heads * GDN_QK_CHANNELS_PER_HEAD
+                            + global.linear_num_value_heads * GDN_VALUE_HEAD_DIM,
+                        exec,
+                    )?;
+                    let mut convolved =
+                        scratch.activation(&[rows, qkv.shape()[1] as usize], exec)?;
+                    {
+                        let _range = ScopedRange::new(c"qwen3_5.delta.conv_packed");
+                        let out = retained_pointer(&mut convolved, exec)?;
+                        let generics = vec![
+                            T::DTYPE.to_string(),
+                            qkv.shape()[1].to_string(),
+                            is_verify.to_string(),
+                        ];
+                        let grid = (
+                            b as u32,
+                            (qkv.shape()[1] as usize / POINTWISE_COLUMNS) as u32,
+                            1,
+                        );
+                        kernels::conv_packed(
+                            out,
+                            delta_live_t,
+                            delta_snap_t,
+                            layer_base,
+                            req_offsets_t,
+                            &*qkv,
+                            w.conv.clone(),
+                        )
+                        .generics(generics)
+                        .grid(grid)
+                        .execute(exec)?;
+                    }
+                    let vh = c.linear_num_value_heads;
+                    let ab = linear_mma(scratch, &n, w.ab.clone(), exec)?;
+                    let a = ab.slice(&[0..rows, 0..vh])?;
+                    let b_proj = ab.slice(&[0..rows, vh..2 * vh])?;
+                    let z = self.mixer_projection(
+                        scratch,
+                        &n,
+                        qn.as_ref(),
+                        w.z.clone(),
+                        global.linear_num_value_heads * GDN_VALUE_HEAD_DIM,
+                        exec,
+                    )?;
+                    drop(qn);
+                    let mut core = scratch.activation(&[rows, vh * GDN_VALUE_HEAD_DIM], exec)?;
+                    {
+                        let _range = ScopedRange::new(c"qwen3_5.delta.recurrence_packed");
+                        let out = retained_pointer(&mut core, exec)?;
+                        let generics = vec![
+                            T::DTYPE.to_string(),
+                            c.linear_num_key_heads.to_string(),
+                            vh.to_string(),
+                            GDN_KEY_HEAD_DIM.to_string(),
+                            GDN_VALUE_HEAD_DIM.to_string(),
+                            is_verify.to_string(),
+                        ];
+                        let grid = (
+                            (b * vh) as u32,
+                            (GDN_VALUE_HEAD_DIM / DELTA_VALUE_COLUMNS) as u32,
+                            1,
+                        );
+                        kernels::delta_packed(
+                            out,
+                            delta_live_t,
+                            delta_snap_t,
+                            layer_base,
+                            req_offsets_t,
+                            &*convolved,
+                            &a,
+                            &b_proj,
+                            w.a_log.clone(),
+                            w.dt.clone(),
+                        )
+                        .generics(generics)
+                        .grid(grid)
+                        .execute(exec)?;
+                    }
+                    let core = core.reshape(&[rows * vh, GDN_VALUE_HEAD_DIM])?;
+                    let z = z.reshape(&[rows * vh, GDN_VALUE_HEAD_DIM])?;
+                    let mut gated = scratch.activation(&[rows * vh, GDN_VALUE_HEAD_DIM], exec)?;
+                    {
+                        let _range = ScopedRange::new(c"qwen3_5.delta.gated_norm");
+                        kernels::gated_norm(
+                            (&mut gated).partition([1, GDN_VALUE_HEAD_DIM]),
+                            &*core,
+                            &*z,
+                            w.norm.clone(),
+                            c.rms_norm_eps,
+                        )
+                        .generics(vec![T::DTYPE.to_string(), GDN_VALUE_HEAD_DIM.to_string()])
+                        .execute(exec)?;
+                    }
+                    self.mixer_output(
+                        scratch,
+                        &*gated.reshape(&[rows, vh * GDN_VALUE_HEAD_DIM])?,
+                        w.out.clone(),
+                        exec,
+                    )?
+                }
+                Mixer::Attention(w) => {
+                    let _mixer = ScopedRange::new(c"qwen3_5.mixer.gqa.packed");
+                    let (ref cache_k, ref cache_v, table_ptr) = attn_backing[cur_attn];
+                    cur_attn += 1;
+                    let qn = if w.q.is_fp8() || w.k.is_fp8() || w.v.is_fp8() {
+                        Some(quantize_input_1x128(scratch, &n, exec)?)
+                    } else {
+                        None
+                    };
+                    let qg = self.mixer_projection(
+                        scratch,
+                        &n,
+                        qn.as_ref(),
+                        w.q.clone(),
+                        global.num_attention_heads * GATED_QUERY_HEAD_DIM,
+                        exec,
+                    )?;
+                    let raw_k = self.mixer_projection(
+                        scratch,
+                        &n,
+                        qn.as_ref(),
+                        w.k.clone(),
+                        global.num_key_value_heads * ATTENTION_HEAD_DIM,
+                        exec,
+                    )?;
+                    let raw_v = self.mixer_projection(
+                        scratch,
+                        &n,
+                        qn.as_ref(),
+                        w.v.clone(),
+                        global.num_key_value_heads * ATTENTION_HEAD_DIM,
+                        exec,
+                    )?;
+                    drop(qn);
+                    let mut q = scratch
+                        .activation(&[rows, c.num_attention_heads * ATTENTION_HEAD_DIM], exec)?;
+                    {
+                        let out = retained_pointer(&mut q, exec)?;
+                        kernels::qk_packed(
+                            out,
+                            &*qg,
+                            w.q_norm.clone(),
+                            self.frequencies.clone(),
+                            c.rms_norm_eps,
+                            row_positions_t,
+                            c.num_attention_heads as i32,
+                        )
+                        .generics(vec![
+                            T::DTYPE.to_string(),
+                            ATTENTION_HEAD_DIM.to_string(),
+                            ROTARY_DIM.to_string(),
+                            "true".into(),
+                        ])
+                        .grid((rows as u32, c.num_attention_heads as u32, 1))
+                        .execute(exec)?;
+                    }
+                    let mut rotated_k = scratch
+                        .activation(&[rows, c.num_key_value_heads * ATTENTION_HEAD_DIM], exec)?;
+                    {
+                        let out = retained_pointer(&mut rotated_k, exec)?;
+                        kernels::qk_packed(
+                            out,
+                            &*raw_k,
+                            w.k_norm.clone(),
+                            self.frequencies.clone(),
+                            c.rms_norm_eps,
+                            row_positions_t,
+                            c.num_key_value_heads as i32,
+                        )
+                        .generics(vec![
+                            T::DTYPE.to_string(),
+                            ATTENTION_HEAD_DIM.to_string(),
+                            ROTARY_DIM.to_string(),
+                            "false".into(),
+                        ])
+                        .grid((rows as u32, c.num_key_value_heads as u32, 1))
+                        .execute(exec)?;
+                    }
+                    kernels::cache_store_pooled_packed(
+                        cache_k.device_pointer(),
+                        cache_v.device_pointer(),
+                        &*rotated_k,
+                        &*raw_v,
+                        table_ptr,
+                        row_table_offsets_t,
+                        row_positions_t,
+                    )
+                    .generics(vec![T::DTYPE.to_string(), ATTENTION_HEAD_DIM.to_string()])
+                    .grid((rows as u32, c.num_key_value_heads as u32, 1))
+                    .execute(exec)?;
+                    let mut attended = scratch
+                        .activation(&[rows, c.num_attention_heads * ATTENTION_HEAD_DIM], exec)?;
+                    kernels::gqa_attention_pooled_packed(
+                        (&mut attended).partition([1, ATTENTION_HEAD_DIM]),
+                        &*q,
+                        cache_k.clone(),
+                        cache_v.clone(),
+                        &*qg,
+                        table_ptr,
+                        row_table_offsets_t,
+                        row_positions_t,
+                    )
+                    .generics(vec![
+                        T::DTYPE.to_string(),
+                        ATTENTION_HEAD_DIM.to_string(),
+                        c.num_attention_heads.to_string(),
+                        c.num_key_value_heads.to_string(),
+                    ])
+                    .execute(exec)?;
+                    self.mixer_output(scratch, &*attended, w.out.clone(), exec)?
+                }
+            };
+            add(&mut residual, &*x, &*mixed, exec)?;
+            self.run_eager_moe_block(scratch, &mut x, &mut residual, layer, exec)?;
+        }
+
+        let _head = ScopedRange::new(c"qwen3_5.head.packed");
+        scratch.head();
+        match head_mode {
+            HeadMode::LastOnly => {
+                let mut gathered = scratch.activation(&[b, h], exec)?;
+                kernels::gather_rows(
+                    (&mut gathered).partition([1, POINTWISE_COLUMNS]),
+                    &*x,
+                    last_row_indices_t,
+                )
+                .generics(vec![T::DTYPE.to_string()])
+                .execute(exec)?;
+                let n = normalize(scratch, &*gathered, self.norm.clone(), c.rms_norm_eps, exec)?;
+                let (logits, token) = self.lm_head_and_argmax(scratch, &*n, exec)?;
+                Ok((logits, token, None))
+            }
+            HeadMode::LastLogitsAllHidden => {
+                let all_normed = normalize(scratch, &*x, self.norm.clone(), c.rms_norm_eps, exec)?;
+                let mut gathered = scratch.activation(&[b, h], exec)?;
+                kernels::gather_rows(
+                    (&mut gathered).partition([1, POINTWISE_COLUMNS]),
+                    &*all_normed,
+                    last_row_indices_t,
+                )
+                .generics(vec![T::DTYPE.to_string()])
+                .execute(exec)?;
+                let (logits, token) = self.lm_head_and_argmax(scratch, &*gathered, exec)?;
+                Ok((logits, token, Some(all_normed.escape())))
+            }
+            HeadMode::AllLogitsAllHidden => {
+                let all_normed = normalize(scratch, &*x, self.norm.clone(), c.rms_norm_eps, exec)?;
+                let (logits, token) = self.lm_head_and_argmax(scratch, &*all_normed, exec)?;
+                Ok((logits, token, Some(all_normed.escape())))
+            }
+        }
+    }
+
     pub(super) unsafe fn enqueue_readback(
         &self,
         logits: impl std::borrow::Borrow<Tensor<f32>> + Send + 'static,
@@ -2596,6 +3760,93 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
             self.readbacks.enqueue(logits, exec)?,
             self.token_readbacks.enqueue(token, exec)?,
         ))
+    }
+
+    pub(super) unsafe fn enqueue_token_readback(
+        &self,
+        token: impl std::borrow::Borrow<Tensor<i32>> + Send + 'static,
+        exec: &ExecutionContext,
+    ) -> Result<Readback<i32>> {
+        let _range = ScopedRange::new(c"qwen3_5.readback.enqueue_token");
+        Ok(self.token_readbacks.enqueue(token, exec)?)
+    }
+
+    /// Commit accepted GDN snapshots across all `B` active contexts and all DeltaNet layers
+    /// in two GPU kernel launches (conv + recurrent) instead of `2 * B * num_delta` D2D API calls.
+    pub(super) unsafe fn commit_gdn_snapshots_packed(
+        &self,
+        contexts: &mut [&mut Qwen3_5Context<T>],
+        snapshots: &[&GdnVerifySnapshots<T>],
+        snap_indices: &[usize],
+        exec: &ExecutionContext,
+    ) -> Result<()> {
+        let _range = ScopedRange::new(c"qwen3_5.spec.commit_gdn_packed");
+        let b = contexts.len();
+        ensure!(
+            b > 0 && snapshots.len() == b && snap_indices.len() == b,
+            "commit_gdn_snapshots_packed batch mismatch"
+        );
+        let c = &self.local_config.text_config;
+        let num_delta = self
+            .layers
+            .iter()
+            .filter(|l| matches!(l.mixer, Mixer::Delta(_)))
+            .count();
+        if num_delta == 0 {
+            return Ok(());
+        }
+        let mut live_ptrs = Vec::with_capacity(num_delta * b * 2);
+        let mut snap_ptrs = Vec::with_capacity(num_delta * b * 2);
+        let mut delta_idx = 0usize;
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            if matches!(layer.mixer, Mixer::Delta(_)) {
+                for req in 0..b {
+                    ensure!(
+                        snap_indices[req] < snapshots[req].max_steps(),
+                        "accepted_step {} exceeds snapshot capacity {}",
+                        snap_indices[req],
+                        snapshots[req].max_steps()
+                    );
+                    let crate::runner::model::qwen3_5::state::LayerState::Delta {
+                        conv,
+                        recurrent,
+                    } = &mut contexts[req].layers[layer_idx]
+                    else {
+                        anyhow::bail!("expected Delta layer state at layer {layer_idx}");
+                    };
+                    let lc = retained_pointer(conv, exec)?.cu_deviceptr();
+                    let lr = retained_pointer(recurrent, exec)?.cu_deviceptr();
+                    let (sc, sr) = snapshots[req].layer_ptrs_readonly(delta_idx, exec)?;
+                    live_ptrs.push(lc);
+                    live_ptrs.push(lr);
+                    snap_ptrs.push(sc);
+                    snap_ptrs.push(sr);
+                }
+                delta_idx += 1;
+            }
+        }
+        let live_t = self.u64_uploads.upload_iter(live_ptrs, exec)?;
+        let snap_t = self.u64_uploads.upload_iter(snap_ptrs, exec)?;
+        let idx_t = self
+            .i32_uploads
+            .upload_iter(snap_indices.iter().map(|&i| i as i32), exec)?;
+        let conv_channels = c.linear_num_key_heads * GDN_QK_CHANNELS_PER_HEAD
+            + c.linear_num_value_heads * GDN_VALUE_HEAD_DIM;
+        let vh = c.linear_num_value_heads;
+        let pairs = (num_delta * b) as u32;
+        kernels::commit_conv_packed(&*live_t, &*snap_t, &*idx_t, b as i32)
+            .generics(vec![T::DTYPE.to_string(), conv_channels.to_string()])
+            .grid((pairs, (conv_channels / POINTWISE_COLUMNS) as u32, 1))
+            .execute(exec)?;
+        kernels::commit_recurrent_packed(&*live_t, &*snap_t, &*idx_t, b as i32)
+            .generics(vec![
+                vh.to_string(),
+                GDN_KEY_HEAD_DIM.to_string(),
+                GDN_VALUE_HEAD_DIM.to_string(),
+            ])
+            .grid((pairs, ((vh * GDN_KEY_HEAD_DIM) / 16) as u32, 1))
+            .execute(exec)?;
+        Ok(())
     }
 }
 
@@ -2675,6 +3926,134 @@ unsafe fn project_fp8_block<T: DType + DeviceCopy, O: DType>(
             LINEAR_TILE_REDUCTION.to_string(),
         ])
         .execute(exec)?;
+    }
+    Ok(())
+}
+
+const GROUPED_MOE_BM: usize = 16;
+
+struct GroupedMoePlan<T: DType> {
+    max_blocks: usize,
+    total_blocks: ScratchTensor<T, i32>,
+    block_expert: ScratchTensor<T, i32>,
+    block_slots: ScratchTensor<T, i32>,
+}
+
+unsafe fn build_grouped_moe_plan<T: DType + DeviceCopy>(
+    scratch: &mut Scratch<T>,
+    selected: &Tensor<i32>,
+    num_experts: usize,
+    exec: &ExecutionContext,
+) -> Result<GroupedMoePlan<T>> {
+    let _range = ScopedRange::new(c"qwen3_5.moe.group_slots");
+    let total_slots = (selected.shape()[0] as usize) * (selected.shape()[1] as usize);
+    let max_blocks = total_slots.min(num_experts + total_slots / GROUPED_MOE_BM);
+    let use_parallel_16 = num_experts >= 16 && num_experts % 16 == 0;
+    let count_shape: &[usize] = if use_parallel_16 {
+        &[num_experts / 16, 16]
+    } else {
+        &[num_experts]
+    };
+    let mut expert_counts = scratch.integer(count_shape, exec)?;
+    let mut expert_block_base = scratch.integer(count_shape, exec)?;
+    let mut total_blocks = scratch.integer(&[1], exec)?;
+    let mut block_expert = scratch.integer(&[max_blocks], exec)?;
+    let mut block_slots = scratch.integer(&[max_blocks, GROUPED_MOE_BM], exec)?;
+
+    let counts_ptr = retained_pointer(&mut expert_counts, exec)?;
+    let base_ptr = retained_pointer(&mut expert_block_base, exec)?;
+    let tb_ptr = retained_pointer(&mut total_blocks, exec)?;
+    let be_ptr = retained_pointer(&mut block_expert, exec)?;
+    let bs_ptr = retained_pointer(&mut block_slots, exec)?;
+    let sel_ptr = selected.device_pointer();
+
+    kernels::moe_count_experts(counts_ptr, sel_ptr, total_slots as i32)
+        .grid((num_experts as u32, 1, 1))
+        .execute(exec)?;
+    if use_parallel_16 {
+        let rows_16 = num_experts / 16;
+        kernels::moe_prefix_blocks_16(&*expert_counts, base_ptr, tb_ptr)
+            .generics(vec![rows_16.to_string(), GROUPED_MOE_BM.to_string()])
+            .grid((rows_16 as u32, 1, 1))
+            .execute(exec)?;
+    } else {
+        kernels::moe_prefix_blocks(counts_ptr, base_ptr, tb_ptr)
+            .generics(vec![num_experts.to_string(), GROUPED_MOE_BM.to_string()])
+            .grid((1, 1, 1))
+            .execute(exec)?;
+    }
+    kernels::moe_scatter_slots(
+        counts_ptr,
+        base_ptr,
+        sel_ptr,
+        be_ptr,
+        bs_ptr,
+        total_slots as i32,
+    )
+    .generics(vec![GROUPED_MOE_BM.to_string()])
+    .grid((num_experts as u32, 1, 1))
+    .execute(exec)?;
+
+    Ok(GroupedMoePlan {
+        max_blocks,
+        total_blocks,
+        block_expert,
+        block_slots,
+    })
+}
+
+unsafe fn expert_project_grouped<T: DType + DeviceCopy>(
+    out: &mut Tensor<T>,
+    x: &Tensor<T>,
+    dense_w: Weight<T>,
+    plan: &GroupedMoePlan<T>,
+    input_repeat: usize,
+    first_expert: Option<usize>,
+    exec: &ExecutionContext,
+) -> Result<()> {
+    let out_ptr = retained_pointer(out, exec)?;
+    let n = out.shape()[1] as usize;
+    let grid = (
+        plan.max_blocks as u32,
+        (n / EXPERT_OUTPUT_COLUMNS) as u32,
+        1,
+    );
+    let generics = vec![
+        T::DTYPE.to_string(),
+        x.shape()[1].to_string(),
+        n.to_string(),
+        GROUPED_MOE_BM.to_string(),
+    ];
+    match first_expert {
+        None => {
+            kernels::expert_mma_grouped(
+                out_ptr,
+                x,
+                dense_w,
+                plan.block_expert.device_pointer(),
+                &*plan.block_slots,
+                plan.total_blocks.device_pointer(),
+                input_repeat as i32,
+            )
+            .generics(generics)
+            .grid(grid)
+            .execute(exec)?;
+        }
+        Some(offset) => {
+            kernels::expert_mma_grouped_partition(
+                out_ptr,
+                x,
+                dense_w,
+                plan.block_expert.device_pointer(),
+                &*plan.block_slots,
+                plan.total_blocks.device_pointer(),
+                input_repeat as i32,
+                offset as i32,
+            )
+            .generics(generics)
+            .grid(grid)
+            .execute(exec)?;
+        }
     }
     Ok(())
 }
@@ -2944,9 +4323,12 @@ unsafe fn project<T: DType, O: DType>(
     bias: &Tensor<T>,
     exec: &ExecutionContext,
 ) -> Result<ScratchTensor<T, O>> {
-    // Preserve GDN a/b MMA rounding; vectorize scalar and 256-way router shapes.
-    // Keep the reduction tree independent of token count for chunked prefill.
-    if T::DTYPE == bf16::DTYPE && O::DTYPE == bf16::DTYPE && matches!(w.shape()[0], 1 | 256) {
+    // Vectorize scalar shared-router shapes and single-token 256-way router; use MMA
+    // for multi-row 256-way router projections to avoid repeated HBM reads across rows.
+    if T::DTYPE == bf16::DTYPE
+        && O::DTYPE == bf16::DTYPE
+        && (w.shape()[0] == 1 || (w.shape()[0] == 256 && x.shape()[0] == 1))
+    {
         let _range = ScopedRange::new(c"qwen3_5.linear.vector");
         kernels::linear_vector((&mut out).partition([1, 4]), x, w)
             .generics(vec![
@@ -3013,6 +4395,14 @@ pub(super) fn validate_prediction(token: i32, logits: &[f32]) -> Result<u32> {
     Ok(token as u32)
 }
 
+/// Validate a token produced by `argmax_blocks_checked` + `argmax_final_checked`,
+/// where any NaN or +/-Inf logit in `[0..vocab_size)` produces sentinel `-1` on GPU.
+pub(super) fn validate_checked_token(token: i32, vocab_size: usize) -> Result<u32> {
+    ensure!(token >= 0, "non-finite logits");
+    ensure!((token as usize) < vocab_size, "invalid greedy prediction");
+    Ok(token as u32)
+}
+
 impl<T: WeightElement + ElementType> CausalModel<Qwen3_5StatePool<T>> for Qwen3_5Engine<T> {
     fn tokenizer(&self) -> &Tokenizer {
         &self.tokenizer
@@ -3034,12 +4424,18 @@ impl<T: WeightElement + ElementType> CausalModel<Qwen3_5StatePool<T>> for Qwen3_
         batch: &mut [ModelInput<'_, Qwen3_5StatePool<T>>],
         policy: Arc<dyn SchedulingPolicy>,
     ) -> Vec<Result<NextToken, ModelError>> {
-        let mut outputs = Vec::with_capacity(batch.len());
-        // shortcut: serial sessions and host token feedback, use packed kernels and
-        // submission-first GPU predictions when optimizing Runner throughput.
-        for input in batch {
-            let mut submitted = false;
-            let result: Result<NextToken, ModelError> = async {
+        if batch.is_empty() {
+            return Vec::new();
+        }
+        // Validate every request up front so invalid entries fail individually
+        // without aborting valid peers in the same packed GPU forward.
+        let mut outputs: Vec<Option<Result<NextToken, ModelError>>> =
+            (0..batch.len()).map(|_| None).collect();
+        let mut valid_indices: Vec<usize> = Vec::with_capacity(batch.len());
+        let mut shared_pool: Option<Arc<Qwen3_5StatePool<T>>> = None;
+
+        for (idx, input) in batch.iter().enumerate() {
+            let check: Result<(), ModelError> = (|| {
                 if !input.kv.has_owned_pool_state() {
                     return Err(ModelError::InvalidInput(
                         "context has been invalidated".into(),
@@ -3059,25 +4455,48 @@ impl<T: WeightElement + ElementType> CausalModel<Qwen3_5StatePool<T>> for Qwen3_
                     .kv
                     .state()
                     .validate(&self.owner, tokens, input.kv.ready_len())?;
+                if let Some(pool) = &shared_pool {
+                    if !Arc::ptr_eq(pool, input.kv.pool()) {
+                        return Err(ModelError::InvalidInput(
+                            "batch requests must share one KV pool".into(),
+                        ));
+                    }
+                } else {
+                    shared_pool = Some(input.kv.pool().clone());
+                }
+                Ok(())
+            })();
+            match check {
+                Ok(()) => valid_indices.push(idx),
+                Err(err) => outputs[idx] = Some(Err(err)),
+            }
+        }
+
+        // Single-request fast path preserves single-token CUDA Graph replay.
+        if valid_indices.len() == 1 {
+            let idx = valid_indices[0];
+            let input = &mut batch[idx];
+            let mut submitted = false;
+            let result: Result<NextToken, ModelError> = async {
+                let tokens = input.token_ids.host()?;
                 let start_pos = input.kv.ready_len();
                 let suffix = Arc::new(tokens[start_pos..].to_vec());
                 let graph = self.prepare_decode_graph(input)?;
-                let (logits, token) =
-                    Self::execute_append_batch(
-                        std::slice::from_mut(input),
-                        &policy,
-                        |batch, exec| {
-                            submitted = true;
-                            let mut view = batch[0]
-                                .kv
-                                .execution_view(batch[0].token_ids.host()?, exec)?;
-                            // SAFETY: view grants this append's resources and retains GPU owners.
-                            Ok(unsafe {
-                                self.submit_pooled(&suffix, &mut view, graph.as_ref(), exec)?
-                            })
-                        },
-                    )
-                    .await?;
+                let (logits, token) = Self::execute_append_batch(
+                    std::slice::from_mut(input),
+                    &policy,
+                    |batch, exec| {
+                        submitted = true;
+                        let mut view = batch[0]
+                            .kv
+                            .execution_view(batch[0].token_ids.host()?, exec)?;
+                        // SAFETY: view grants this append's resources and retains GPU owners.
+                        Ok(unsafe {
+                            self.submit_pooled(&suffix, &mut view, graph.as_ref(), exec)?
+                        })
+                    },
+                )
+                .await?;
                 let next = validate_prediction(token.as_slice()[0], logits.as_slice())?;
                 Ok(NextToken::Host(next))
             }
@@ -3088,9 +4507,132 @@ impl<T: WeightElement + ElementType> CausalModel<Qwen3_5StatePool<T>> for Qwen3_
             {
                 input.kv.invalidate();
             }
-            outputs.push(result);
+            outputs[idx] = Some(result);
+            return outputs.into_iter().map(Option::unwrap).collect();
         }
-        outputs
+
+        // Multi-request packed GPU forward: shares all 40 layers' Linear/MoE/LM-head
+        // weight reads across every valid request in one launch, replaying a captured
+        // PackedGraph when CUDA Graphs are enabled and every request decodes 1 token.
+        if valid_indices.len() > 1 {
+            let mut packed_ids = Vec::new();
+            for &idx in &valid_indices {
+                let tokens = batch[idx].token_ids.host().unwrap();
+                let start_pos = batch[idx].kv.ready_len();
+                packed_ids.extend_from_slice(&tokens[start_pos..]);
+            }
+            let packed_ids = Arc::new(packed_ids);
+            let mut submitted = false;
+            let vocab = self.local_config.text_config.vocab_size;
+            let all_single_decode = packed_ids.len() == valid_indices.len()
+                && valid_indices.iter().all(|&i| batch[i].kv.ready_len() > 0);
+            let packed_graph = if all_single_decode {
+                self.prepare_packed_graph(
+                    batch[valid_indices[0]].kv,
+                    valid_indices.len(),
+                    packed_ids.len(),
+                    HeadMode::LastOnly,
+                    false,
+                )
+                .map_err(ModelError::from)
+            } else {
+                Ok(None)
+            };
+
+            let batch_result: Result<Vec<u32>, ModelError> = async {
+                let packed_graph = packed_graph?;
+                let rb_tokens = with_context(|exec| {
+                    value((|| -> Result<_, ModelError> {
+                        let mut valid_refs: Vec<&mut ModelInput<'_, Qwen3_5StatePool<T>>> = batch
+                            .iter_mut()
+                            .enumerate()
+                            .filter(|(i, _)| valid_indices.contains(i))
+                            .map(|(_, input)| input)
+                            .collect();
+                        {
+                            let mut appends: Vec<_> = valid_refs
+                                .iter_mut()
+                                .map(|input| {
+                                    let count = input.uncached_len();
+                                    (&mut *input.kv, count)
+                                })
+                                .collect();
+                            crate::runner::kv_pool::KVContext::prepare_append_batch(
+                                &mut appends,
+                                exec,
+                            )?;
+                        }
+                        submitted = true;
+                        let mut views = Vec::with_capacity(valid_refs.len());
+                        for input in valid_refs.iter_mut() {
+                            let tokens = input.token_ids.host()?;
+                            views.push(input.kv.execution_view(tokens, exec)?);
+                        }
+                        if let Some(graph) = packed_graph.as_ref() {
+                            let (tokens, _) = unsafe {
+                                self.replay_packed_graph(
+                                    graph,
+                                    packed_ids.as_slice(),
+                                    &mut views,
+                                    None,
+                                    exec,
+                                )?
+                            };
+                            Ok(unsafe { self.enqueue_token_readback(tokens, exec)? })
+                        } else {
+                            let (_logits, tokens, _) = unsafe {
+                                let ids = self.uploads.upload(
+                                    packed_ids.clone(),
+                                    &[packed_ids.len()],
+                                    exec,
+                                )?;
+                                self.compute_packed(
+                                    &ids,
+                                    &mut views,
+                                    None,
+                                    HeadMode::LastOnly,
+                                    exec,
+                                )?
+                            };
+                            Ok(unsafe { self.enqueue_token_readback(tokens, exec)? })
+                        }
+                    })())
+                })
+                .schedule(&policy)?
+                .await??;
+
+                for &idx in &valid_indices {
+                    batch[idx].kv.commit_append()?;
+                }
+                let mut preds = Vec::with_capacity(valid_indices.len());
+                for &tok in rb_tokens.as_slice() {
+                    preds.push(validate_checked_token(tok, vocab)?);
+                }
+                Ok(preds)
+            }
+            .await;
+
+            match batch_result {
+                Ok(preds) => {
+                    for (idx, tok) in valid_indices.into_iter().zip(preds) {
+                        outputs[idx] = Some(Ok(NextToken::Host(tok)));
+                    }
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    for idx in valid_indices {
+                        if batch[idx].kv.has_owned_pool_state()
+                            && (batch[idx].kv.is_pending() || submitted)
+                        {
+                            batch[idx].kv.invalidate();
+                        }
+                        outputs[idx] = Some(Err(ModelError::Execution(msg.clone())));
+                    }
+                }
+            }
+        }
+
+        outputs.into_iter().map(Option::unwrap).collect()
     }
 }
 

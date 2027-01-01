@@ -21,7 +21,8 @@ pub use qwen3_5::{
     Qwen3_5QuantizationConfig, Qwen3_5RopeType, Qwen3_5SessionState, Qwen3_5Snapshot,
     Qwen3_5StateComponent, Qwen3_5StateCopyBlock, Qwen3_5StateCopyPlan, Qwen3_5StatePool,
     Qwen3_5TextConfig, Qwen3_5WorkspaceMetrics, SpeculativeConfig, SpeculativeOutput,
-    SpeculativeSession, SpeculativeStats, DEFAULT_SPECULATIVE_DRAFT_STEPS, FP8_ACT_EPS,
+    SpeculativeRequest, SpeculativeSession, SpeculativeStats, DEFAULT_SPECULATIVE_DRAFT_STEPS,
+    FP8_ACT_EPS,
     FP8_BLOCK_SIZE, FP8_E4M3_MAX, SHARD_TRANSFER_SCHEMA_VERSION,
 };
 pub use qwen3_5::speculative::sampling as speculative_sampling;
