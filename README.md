@@ -104,8 +104,7 @@ against this baseline; INT4/AWQ/GGUF support is optional. FP8 alone does not mak
   argmax, batched 2-kernel GDN commit, and `PackedGraph` CUDA Graphs reaches
   **`648.9 tok/s`** at `B = 4, K = 3` (`394.5 ms`, exceeding SGLang `644.9 tok/s`)
   and **`409.1 tok/s`** at `B = 4, K = 0` (`92.3%` of SGLang Graph `443.0 tok/s`).
-  Next milestone: **W15 — End-to-end load validation and integrated acceptance**
-  (sustained arrivals, bounded resources, routing/SLO evaluation and one reproducible report). See [w14.md](rust/docs/w14.md),
+  See [w14.md](rust/docs/w14.md),
   [w13.md](rust/docs/w13.md), [w11.md](rust/docs/w11.md), [parallel validation record](rust/engine/README.md#qwen35-tensor-and-expert-parallel-correctness-baseline),
   and [Runner PD lifecycle](rust/engine/README.md#runner-pd-lifecycle).
 - Unified `CausalModel::next_tokens`; Runner owns greedy generation, EOS/budgets,
