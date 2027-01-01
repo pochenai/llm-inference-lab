@@ -47,7 +47,7 @@ GPUs. Multi-GPU and PD experiments require the corresponding GPU allocation.
 | 11 | Execution domains, model parallelism and replica routing | ✅ Done; TP/attention-TP/EP integrated with Runner + rank-local pools; physical 2-GPU NCCL (including 35B BF16), bandwidth, and TP=2 vs 2-replica controls validated |
 | 12 | Prefill/decode disaggregation and whole-state handoff | ✅ Done; direct shard copy plan, pre-registered `HostStagingPool`, GPUDirect-ready `TransferBackend` + Mooncake TCP, Runner P/D roles, TCP control plane, failure tests, and physical 2-GPU PD validated |
 | 13 | [Official Qwen3.5-35B-A3B-FP8 execution](rust/docs/w13.md) | ✅ Done; 33.26 GiB single-GPU / 18.50 GiB/GPU TP=2 EP=2, `1x128` dynamic act quant, MTP contract, CUDA Graph, PyTorch 2.8 FP8 (`cos=0.9990`) & W10 BF16 parity validated; decode GEMV follow-up 3.1× (`8.5 ms/tok` single-GPU Graph) |
-| 14 | Speculative decoding | ⬜ Planned; one draft/verify path with state rollback |
+| 14 | [Speculative decoding (built-in MTP)](rust/docs/w14.md) | ✅ Done; built-in 1-layer Qwen3.5 MTP (`K=3` default aligned with SGLang), non-destructive GDN intermediate snapshots + O(1) KV rollback, corrected rejection sampling tests; 1.57×–1.72× on code (`4.56 ms/tok`), 1.57× on prose, honest low-accept regression (`0.85×` at `K=4`) & `B=4` `2.05×` measured on RTX 6000D |
 | 15 | Hierarchical KV/model-state caching | ⬜ Planned; bounded GPU/CPU residency, eviction and reload |
 | 16 | End-to-end load validation and integrated acceptance | ⬜ Planned; sustained arrivals, resource cleanup, routing/SLO evaluation, small ablations and one reproducible report |
 
@@ -70,16 +70,24 @@ against this baseline; INT4/AWQ/GGUF support is optional. FP8 alone does not mak
 
 ## Current baseline and next experiment
 
-- W13 is complete on physical RTX 4090 (48 GiB): official `Qwen3.5-35B-A3B-FP8`
-  (rev `9d1823d2dee688a6b25e77009dc727688c44936e`) loads raw `F8_E4M3` bytes +
-  `128x128` FP32 `weight_scale_inv` without BF16 widening (`33.26 GiB` resident
-  weights, `34.10 GiB` peak VRAM on 1 GPU; `18.50 GiB/GPU` under physical 2-GPU
-  TP=2/EP=2 NCCL), validates the 1,560-tensor MTP loading contract for W14, and
-  matches independent PyTorch 2.8 native `torch.float8_e4m3fn` (`cos = 0.9990`
-  on 35B; `max_abs = 0.000000` on `tiny_fp8`) and W10 BF16 (`cos = 0.9974`,
-  token-for-token identical 16-token generation). Next milestone: **W14 —
-  Speculative decoding** (draft/verify with hybrid recurrent state rollback).
-  See [w13.md](rust/docs/w13.md), [w11.md](rust/docs/w11.md), [parallel validation record](rust/engine/README.md#qwen35-tensor-and-expert-parallel-correctness-baseline),
+- W14 is complete on single RTX 6000D (83.6 GiB): built-in 1-layer MTP greedy
+  speculative decoding for `Qwen3.5-35B-A3B` BF16 (sharing `LinearWeight<T>`
+  for FP8 compatibility, default `K = 3` draft steps aligned with SGLang NEXTN)
+  matches independent PyTorch 2.8 MTP (`max_abs = 0.000000`, `cos = 1.000000`
+  across 3 chained steps on `tiny_mtp`), matches non-speculative 35B greedy
+  output token-for-token across `K = 1..4`, rolls back hybrid GDN recurrent
+  state via non-destructive per-step GPU snapshots (`conv_verify` /
+  `delta_verify`) and O(1) KV truncation, validates corrected rejection
+  sampling (`speculative::sampling`), and achieves **1.57×–1.72×** decode
+  speedup on code (`4.56 ms/tok`, `219.1 tok/s` at `K = 4`; `5.01 ms/tok` at
+  `K = 3`), **1.57×** on prose (`5.16 ms/tok` at `K = 2`), **2.05×** aggregate
+  throughput at `B = 4`, and documents the low-acceptance inflection/regression
+  (`0.98×` at `K = 3`, `0.85×` at `K = 4` on obscure multilingual words), and
+  matches/beats SGLang 0.5.9 NEXTN `K = 3` CUDA Graph at `B = 1` E2E (`code`:
+  `359.1` vs `356.3 ms`; `prose`: `378.0` vs `450.6 ms`; `low_accept`: `568.9`
+  vs `581.1 ms`). Next milestone: **W15 — Hierarchical KV/model-state caching** (GPU/CPU residency,
+  write-back/reload, and bounded eviction). See [w14.md](rust/docs/w14.md),
+  [w13.md](rust/docs/w13.md), [w11.md](rust/docs/w11.md), [parallel validation record](rust/engine/README.md#qwen35-tensor-and-expert-parallel-correctness-baseline),
   and [Runner PD lifecycle](rust/engine/README.md#runner-pd-lifecycle).
 - Unified `CausalModel::next_tokens`; Runner owns greedy generation, EOS/budgets,
   sessions and streamed text. Qwen executes ragged suffixes in one packed GPU forward.

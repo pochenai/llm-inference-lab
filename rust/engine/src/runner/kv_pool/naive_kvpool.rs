@@ -846,6 +846,34 @@ impl<T: DType + DeviceCopy + ElementType> KVPool for NaiveKVPool<T> {
         drop(state);
     }
 
+    fn truncate(&self, state: &mut Self::ContextState, new_len: usize) -> Result<()> {
+        self.validate_state(state)?;
+        let mut slots = state.lease.slots.lock().unwrap();
+        let cached = slots.prefix.as_ref().map_or(0, PrefixLease::token_len);
+        if new_len < cached || new_len > slots.mapping.len() {
+            return Err(KVPoolError::InvalidInput(
+                "KV truncate length must stay within owned suffix".into(),
+            ));
+        }
+        let drop_count = slots.mapping.len() - new_len;
+        if drop_count == 0 {
+            return Ok(());
+        }
+        if slots.owned.len() < drop_count {
+            return Err(KVPoolError::InvalidInput(
+                "KV owned slots shorter than truncated suffix".into(),
+            ));
+        }
+        let removed_mapping = slots.mapping.split_off(new_len);
+        let owned_keep = slots.owned.len() - drop_count;
+        let removed_owned = slots.owned.split_off(owned_keep);
+        debug_assert_eq!(removed_mapping, removed_owned);
+        let mut allocation = self.allocation.lock().unwrap();
+        allocation.bound_positions = allocation.bound_positions.saturating_sub(drop_count);
+        allocation.free_slots.extend(removed_owned);
+        Ok(())
+    }
+
     fn metrics(&self) -> KVPoolMetrics {
         let allocation = self.allocation.lock().unwrap();
         let c = self.config;

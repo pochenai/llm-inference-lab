@@ -131,6 +131,13 @@ pub trait KVPool: Sized + Send + Sync {
         Ok(())
     }
 
+    /// Reclaim tail slots beyond `new_len` on an idle context (used for speculative rollback).
+    fn truncate(&self, _state: &mut Self::ContextState, _new_len: usize) -> Result<()> {
+        Err(KVPoolError::InvalidInput(
+            "KV pool does not support truncation".into(),
+        ))
+    }
+
     /// Drop context ownership; in-flight submission leases delay actual row/slot reuse.
     fn release_state(&self, state: Self::ContextState);
     fn metrics(&self) -> KVPoolMetrics;
@@ -528,6 +535,27 @@ impl<P: KVPool> KVContext<P> {
             ));
         }
         self.commit_append()
+    }
+
+    /// Truncate an idle context back to `new_len`, returning discarded tail slots to the pool.
+    pub fn truncate(&mut self, new_len: usize) -> ContextResult<()> {
+        if self.is_pending() {
+            return Err(KVContextError::InvalidState(
+                "cannot truncate KV context while an append is pending".into(),
+            ));
+        }
+        if new_len > self.ready_len {
+            return Err(KVContextError::InvalidState(
+                "truncate length exceeds ready_len".into(),
+            ));
+        }
+        let state = self
+            .state
+            .as_mut()
+            .ok_or_else(|| KVContextError::InvalidState("context is invalidated".into()))?;
+        self.pool.truncate(state, new_len)?;
+        self.ready_len = new_len;
+        Ok(())
     }
 
     /// Release ownership, including failed pending appends. Pool leases protect GPU work.

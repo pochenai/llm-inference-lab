@@ -5,11 +5,11 @@ use clap::Parser;
 use cuda_async::scheduling_policies::SchedulingPolicy;
 use engine::{
     runner::{
-        kv_pool::KVPool,
+        kv_pool::{KVContext, KVPool},
         loader::WeightLoader,
         model::{
             inspect_mtp_contract, CausalModel, Qwen3_5Engine, Qwen3_5ParallelConfig,
-            Qwen3_5ParallelEngine, Qwen3_5ParallelStatePool, Qwen3_5StatePool,
+            Qwen3_5ParallelEngine, Qwen3_5ParallelStatePool, Qwen3_5StatePool, SpeculativeConfig,
         },
         model_runner::RunnerBuilder,
     },
@@ -55,6 +55,10 @@ struct Args {
     /// Replay single-token pooled decode with CUDA Graphs.
     #[arg(long)]
     cuda_graph: bool,
+    /// Enable built-in MTP greedy speculative decoding with K draft steps per round
+    /// (defaults to 3 when passed without a value, aligned with SGLang Qwen3.5 NEXTN).
+    #[arg(long, num_args = 0..=1, default_missing_value = "3")]
+    speculative_steps: Option<usize>,
     /// Write standalone first-step FP32 logits before running the Runner example.
     #[arg(long)]
     logits: Option<PathBuf>,
@@ -78,6 +82,10 @@ async fn main() -> Result<()> {
         ensure!(
             !args.cuda_graph,
             "parallel Runner CUDA Graph replay is not implemented"
+        );
+        ensure!(
+            args.speculative_steps.is_none(),
+            "parallel MTP speculative decoding is not implemented"
         );
         let layout = Qwen3_5ParallelConfig {
             tp_size: args.tp_size,
@@ -126,11 +134,19 @@ async fn main() -> Result<()> {
         args.devices.len() == 1,
         "single-rank execution uses one device"
     );
-    let model = Qwen3_5Engine::<cutile::core::bf16>::load(&args.model_dir, &policy).await?;
-    let model = if args.cuda_graph {
-        model.with_cuda_graphs()
+    let model = if args.speculative_steps.is_some() {
+        ensure!(
+            !args.cuda_graph,
+            "speculative CUDA Graph replay is not yet enabled; omit --cuda-graph"
+        );
+        Qwen3_5Engine::<cutile::core::bf16>::load_with_mtp(&args.model_dir, &policy).await?
     } else {
-        model
+        let model = Qwen3_5Engine::<cutile::core::bf16>::load(&args.model_dir, &policy).await?;
+        if args.cuda_graph {
+            model.with_cuda_graphs()
+        } else {
+            model
+        }
     };
     if let Ok(loader) = WeightLoader::new(&args.model_dir) {
         if loader.tensor_names().any(|name| name.starts_with("mtp.")) {
@@ -148,16 +164,18 @@ async fn main() -> Result<()> {
         }
     }
     eprintln!(
-        "Loaded {} weight bytes ({}) in {:.2}s",
+        "Loaded {} weight bytes ({}, mtp={} bytes) in {:.2}s",
         model.weight_bytes(),
         if model.config().is_fp8() {
             "fp8"
         } else {
             "bf16"
         },
+        model.mtp_weight_bytes(),
         started.elapsed().as_secs_f64()
     );
-    let (ids, max_seq_len) = encode(&args, model.tokenizer(), &text)?;
+    let (ids, base_max_seq_len) = encode(&args, model.tokenizer(), &text)?;
+    let max_seq_len = base_max_seq_len + args.speculative_steps.unwrap_or(0);
     eprintln!(
         "State budget: {} bytes/session",
         model
@@ -176,6 +194,77 @@ async fn main() -> Result<()> {
         let mut context = model.new_context(max_seq_len).await?;
         let (_, logits) = model.step_with_logits(&ids, &mut context).await?;
         write_logits(path, logits)?;
+    }
+    if let Some(k) = args.speculative_steps {
+        let cfg = SpeculativeConfig { num_draft_steps: k };
+        cfg.validate()?;
+        let initial = pool.metrics();
+        let mut session = model.new_speculative_session(max_seq_len, cfg).await?;
+        let mut first_output = None;
+        let mut last_stats = None;
+        let run_started = Instant::now();
+        let mut warm_started = None;
+        for iter in 0..args.repeat.get() {
+            if iter == 1 {
+                warm_started = Some(Instant::now());
+            }
+            let mut kv = KVContext::new(pool.clone())?;
+            let mut history = ids.clone();
+            let out = model
+                .generate_speculative_pooled(
+                    &mut kv,
+                    &mut session,
+                    &mut history,
+                    args.max_new_tokens.get(),
+                    cfg,
+                    None,
+                )
+                .await?;
+            kv.release();
+            ensure!(
+                pool.metrics() == initial,
+                "speculative session KV/state was not released"
+            );
+            if let Some(expected) = &first_output {
+                ensure!(
+                    &out.text == expected,
+                    "repeated speculative output differs"
+                );
+            } else {
+                first_output = Some(out.text);
+            }
+            last_stats = Some(out.stats);
+            session = model.new_speculative_session(max_seq_len, cfg).await?;
+        }
+        let s = last_stats.unwrap();
+        println!("{}", first_output.unwrap());
+        eprintln!(
+            "Speculative (greedy MTP K={}): {} tokens, rounds={}, accept={}/{} ({:.1}%), mean_tok/verify={:.2}, prefill={:.1}ms, decode={:.2}ms/tok ({:.1} tok/s), breakdown[ext={:.1}ms draft={:.1}ms verify={:.1}ms rollback={:.1}ms], gdn_snap={} MiB, mtp_kv={} KiB; total={:.3}s{}",
+            k,
+            s.total_generated_tokens,
+            s.verify_rounds,
+            s.accepted_draft_tokens,
+            s.proposed_draft_tokens,
+            s.acceptance_rate() * 100.0,
+            s.mean_tokens_per_verify(),
+            s.prefill_seconds * 1000.0,
+            s.decode_ms_per_token(),
+            s.decode_tokens_per_second(),
+            s.draft_extend_seconds * 1000.0,
+            s.draft_decode_seconds * 1000.0,
+            s.verify_seconds * 1000.0,
+            s.rollback_seconds * 1000.0,
+            s.gdn_snapshot_bytes / (1024 * 1024),
+            s.mtp_kv_bytes / 1024,
+            run_started.elapsed().as_secs_f64(),
+            warm_started
+                .map(|w| format!(
+                    " (warm {:.2}ms/req)",
+                    w.elapsed().as_secs_f64() * 1000.0 / (args.repeat.get() - 1) as f64
+                ))
+                .unwrap_or_default(),
+        );
+        return Ok(());
     }
     run(&args, model, pool, policy, text).await
 }

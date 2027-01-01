@@ -98,6 +98,21 @@ mod ops {
     }
 
     #[cutile::entry()]
+    pub(super) unsafe fn concat_2h<T: ElementType, const H: i32>(
+        out: *mut T,
+        left: &Tensor<T, { [-1, H] }>,
+        right: &Tensor<T, { [-1, H] }>,
+    ) {
+        let p = get_tile_block_id();
+        let a = left.partition(shape![1, POINTWISE_COLUMNS]).load([p.0, p.1]);
+        let b = right
+            .partition(shape![1, POINTWISE_COLUMNS])
+            .load([p.0, p.1]);
+        store_values::<T, 1, POINTWISE_COLUMNS>(out, a, p.0, p.1 * POINTWISE_COLUMNS, 2 * H);
+        store_values::<T, 1, POINTWISE_COLUMNS>(out, b, p.0, H + p.1 * POINTWISE_COLUMNS, 2 * H);
+    }
+
+    #[cutile::entry()]
     pub(super) fn norm<T: ElementType, const D: i32, const ZERO_CENTERED: bool>(
         out: &mut Tensor<T, { [1, D] }>,
         x: &Tensor<T, { [-1, D] }>,
@@ -140,6 +155,118 @@ mod ops {
         conv_impl::<T, C>(out, pointer_to_tile(state), x, weight);
     }
 
+    /// Non-destructive speculative verify conv1d: reads initial history from
+    /// `live_state` without mutating it, writing each step's post-token history
+    /// into `snapshots[row, 0..CONV_HISTORY_LEN, 0..C]`.
+    #[cutile::entry()]
+    pub(super) unsafe fn conv_verify<T: ElementType, const C: i32>(
+        out: *mut T,
+        live_state: *const T,
+        snapshots: *mut T,
+        x: &Tensor<T, { [-1, C] }>,
+        weight: &Tensor<T, { [CONV_KERNEL_SIZE, C] }>,
+    ) {
+        let one: Tile<f32, { [1, POINTWISE_COLUMNS] }> =
+            constant(1.0f32, shape![1, POINTWISE_COLUMNS]);
+        let zero: Tile<f32, { [1, POINTWISE_COLUMNS] }> =
+            constant(0.0f32, shape![1, POINTWISE_COLUMNS]);
+        let block = program_id(1);
+        let channels: Tile<i32, { [POINTWISE_COLUMNS] }> = iota(shape![POINTWISE_COLUMNS]);
+        let base = pointer_to_tile(live_state);
+        let base = base.reshape(shape![1]);
+        let base = base.broadcast(shape![POINTWISE_COLUMNS]);
+        let offsets = channels + (block * POINTWISE_COLUMNS).broadcast(shape![POINTWISE_COLUMNS]);
+        let source = base.offset_tile(offsets);
+        let (s0, _t): (Tile<T, { [POINTWISE_COLUMNS] }>, Token) = load_ptr_tko(
+            source,
+            ordering::Weak,
+            None::<scope::TileBlock>,
+            None,
+            None,
+            None,
+            Latency::<1>,
+        );
+        let source = base.offset_tile(offsets + C.broadcast(shape![POINTWISE_COLUMNS]));
+        let (s1, _t): (Tile<T, { [POINTWISE_COLUMNS] }>, Token) = load_ptr_tko(
+            source,
+            ordering::Weak,
+            None::<scope::TileBlock>,
+            None,
+            None,
+            None,
+            Latency::<1>,
+        );
+        let source = base.offset_tile(offsets + (2 * C).broadcast(shape![POINTWISE_COLUMNS]));
+        let (s2, _t): (Tile<T, { [POINTWISE_COLUMNS] }>, Token) = load_ptr_tko(
+            source,
+            ordering::Weak,
+            None::<scope::TileBlock>,
+            None,
+            None,
+            None,
+            Latency::<1>,
+        );
+        let mut s0 = s0.reshape(shape![1, POINTWISE_COLUMNS]);
+        let mut s1 = s1.reshape(shape![1, POINTWISE_COLUMNS]);
+        let mut s2 = s2.reshape(shape![1, POINTWISE_COLUMNS]);
+        let w0: Tile<f32, { [1, POINTWISE_COLUMNS] }> = convert_tile(
+            weight
+                .partition(shape![1, POINTWISE_COLUMNS])
+                .load([0, block]),
+        );
+        let w1: Tile<f32, { [1, POINTWISE_COLUMNS] }> = convert_tile(
+            weight
+                .partition(shape![1, POINTWISE_COLUMNS])
+                .load([1, block]),
+        );
+        let w2: Tile<f32, { [1, POINTWISE_COLUMNS] }> = convert_tile(
+            weight
+                .partition(shape![1, POINTWISE_COLUMNS])
+                .load([2, block]),
+        );
+        let w3: Tile<f32, { [1, POINTWISE_COLUMNS] }> = convert_tile(
+            weight
+                .partition(shape![1, POINTWISE_COLUMNS])
+                .load([CONV_HISTORY_LEN, block]),
+        );
+        for row in 0..x.shape()[0] {
+            let current = x.partition(shape![1, POINTWISE_COLUMNS]).load([row, block]);
+            let a: Tile<f32, { [1, POINTWISE_COLUMNS] }> = convert_tile(s0);
+            let b: Tile<f32, { [1, POINTWISE_COLUMNS] }> = convert_tile(s1);
+            let c: Tile<f32, { [1, POINTWISE_COLUMNS] }> = convert_tile(s2);
+            let d: Tile<f32, { [1, POINTWISE_COLUMNS] }> = convert_tile(current);
+            let y = a * w0 + b * w1 + c * w2 + d * w3;
+            let result: Tile<T, { [1, POINTWISE_COLUMNS] }> =
+                convert_tile(y / (one + exp(zero - y)));
+            store_values::<T, 1, POINTWISE_COLUMNS>(out, result, row, block * POINTWISE_COLUMNS, C);
+            s0 = s1;
+            s1 = s2;
+            s2 = current;
+            let snap_row = row * CONV_HISTORY_LEN;
+            store_values::<T, 1, POINTWISE_COLUMNS>(
+                snapshots,
+                s0,
+                snap_row,
+                block * POINTWISE_COLUMNS,
+                C,
+            );
+            store_values::<T, 1, POINTWISE_COLUMNS>(
+                snapshots,
+                s1,
+                snap_row + 1,
+                block * POINTWISE_COLUMNS,
+                C,
+            );
+            store_values::<T, 1, POINTWISE_COLUMNS>(
+                snapshots,
+                s2,
+                snap_row + 2,
+                block * POINTWISE_COLUMNS,
+                C,
+            );
+        }
+    }
+
     #[cutile::entry()]
     pub(super) unsafe fn conv_graph<T: ElementType, const C: i32>(
         out: *mut T,
@@ -175,6 +302,152 @@ mod ops {
         dt: &Tensor<f32, { [VH] }>,
     ) {
         delta_impl::<T, KH, VH, K, V>(out, pointer_to_tile(state), qkv, a, b, a_log, dt);
+    }
+
+    /// Non-destructive speculative verify GDN recurrence: reads initial state from
+    /// `live_state` without mutating it, writing each step's post-token recurrent
+    /// matrix into `snapshots[row, 0..VH*K, 0..V]`.
+    #[cutile::entry()]
+    pub(super) unsafe fn delta_verify<
+        T: ElementType,
+        const KH: i32,
+        const VH: i32,
+        const K: i32,
+        const V: i32,
+    >(
+        out: *mut T,
+        live_state: *const f32,
+        snapshots: *mut f32,
+        qkv: &Tensor<T, { [-1, -1] }>,
+        a: &Tensor<T, { [-1, VH] }>,
+        b: &Tensor<T, { [-1, VH] }>,
+        a_log: &Tensor<f32, { [VH] }>,
+        dt: &Tensor<f32, { [VH] }>,
+    ) {
+        let epsilon: Tile<f32, { [1] }> = constant(1e-6f32, shape![1]);
+        let zero: Tile<f32, { [1] }> = constant(0.0f32, shape![1]);
+        let one: Tile<f32, { [1] }> = constant(1.0f32, shape![1]);
+        let width: f32 = convert_scalar(K);
+        let head = program_id(0);
+        let column = program_id(1);
+        let key_head = head / (VH / KH);
+        let keys: Tile<i32, { [K] }> = iota(shape![K]);
+        let values: Tile<i32, { [DELTA_VALUE_COLUMNS] }> = iota(shape![DELTA_VALUE_COLUMNS]);
+        let offsets = (keys * V.broadcast(shape![K]) + (head * K * V).broadcast(shape![K]))
+            .reshape(shape![K, 1])
+            .broadcast(shape![K, DELTA_VALUE_COLUMNS])
+            + (values + (column * DELTA_VALUE_COLUMNS).broadcast(shape![DELTA_VALUE_COLUMNS]))
+                .reshape(shape![1, DELTA_VALUE_COLUMNS])
+                .broadcast(shape![K, DELTA_VALUE_COLUMNS]);
+        let live_base = pointer_to_tile(live_state);
+        let live_base = live_base.reshape(shape![1, 1]);
+        let live_base = live_base.broadcast(shape![K, DELTA_VALUE_COLUMNS]);
+        let source = live_base.offset_tile(offsets);
+        let (mut s, _t): (Tile<f32, { [K, DELTA_VALUE_COLUMNS] }>, Token) = load_ptr_tko(
+            source,
+            ordering::Weak,
+            None::<scope::TileBlock>,
+            None,
+            None,
+            None,
+            Latency::<1>,
+        );
+        let snap_base = pointer_to_tile(snapshots);
+        let snap_base = snap_base.reshape(shape![1, 1]);
+        let snap_base = snap_base.broadcast(shape![K, DELTA_VALUE_COLUMNS]);
+        let step_stride = VH * K * V;
+        let al = a_log.partition(shape![1]).load([head]).reshape(shape![1]);
+        let bias = dt.partition(shape![1]).load([head]).reshape(shape![1]);
+        for row in 0..qkv.shape()[0] {
+            let q: Tile<f32, { [K] }> = convert_tile(
+                qkv.partition(shape![1, K])
+                    .load([row, key_head])
+                    .reshape(shape![K]),
+            );
+            let k: Tile<f32, { [K] }> = convert_tile(
+                qkv.partition(shape![1, K])
+                    .load([row, KH + key_head])
+                    .reshape(shape![K]),
+            );
+            let qsum: Tile<f32, { [1] }> = reduce_sum(q * q, 0);
+            let qsum = qsum.reshape(shape![1]);
+            let ksum: Tile<f32, { [1] }> = reduce_sum(k * k, 0);
+            let ksum = ksum.reshape(shape![1]);
+
+            let q = q * rsqrt(qsum + epsilon, ftz::Disabled).broadcast(shape![K])
+                / sqrt(
+                    width.broadcast(shape![K]),
+                    rounding::NearestEven,
+                    ftz::Disabled,
+                );
+            let k = k * rsqrt(ksum + epsilon, ftz::Disabled).broadcast(shape![K]);
+            let av: Tile<f32, { [1] }> = convert_tile(
+                a.partition(shape![1, 1])
+                    .load([row, head])
+                    .reshape(shape![1]),
+            );
+            let bv: Tile<f32, { [1] }> = convert_tile(
+                b.partition(shape![1, 1])
+                    .load([row, head])
+                    .reshape(shape![1]),
+            );
+            let av = av + bias;
+            let softplus = max_tile(av, zero) + log(one + exp(zero - absf(av)));
+            let decay = exp(zero - exp(al) * softplus);
+            let beta_bf: Tile<T, { [1] }> = convert_tile(one / (one + exp(zero - bv)));
+            let beta: Tile<f32, { [1] }> = convert_tile(beta_bf);
+            s = s * decay
+                .reshape(shape![1, 1])
+                .broadcast(shape![K, DELTA_VALUE_COLUMNS]);
+            let memory: Tile<f32, { [DELTA_VALUE_COLUMNS] }> = reduce_sum(
+                s * k
+                    .reshape(shape![K, 1])
+                    .broadcast(shape![K, DELTA_VALUE_COLUMNS]),
+                0,
+            );
+            let v: Tile<f32, { [DELTA_VALUE_COLUMNS] }> = convert_tile(
+                qkv.partition(shape![1, DELTA_VALUE_COLUMNS])
+                    .load([
+                        row,
+                        2 * KH * K / DELTA_VALUE_COLUMNS + head * V / DELTA_VALUE_COLUMNS + column,
+                    ])
+                    .reshape(shape![DELTA_VALUE_COLUMNS]),
+            );
+            let update = (v - memory) * beta.broadcast(shape![DELTA_VALUE_COLUMNS]);
+            s = s + k
+                .reshape(shape![K, 1])
+                .broadcast(shape![K, DELTA_VALUE_COLUMNS])
+                * update
+                    .reshape(shape![1, DELTA_VALUE_COLUMNS])
+                    .broadcast(shape![K, DELTA_VALUE_COLUMNS]);
+            let y: Tile<f32, { [DELTA_VALUE_COLUMNS] }> = reduce_sum(
+                s * q
+                    .reshape(shape![K, 1])
+                    .broadcast(shape![K, DELTA_VALUE_COLUMNS]),
+                0,
+            );
+            let result: Tile<T, { [1, DELTA_VALUE_COLUMNS] }> =
+                convert_tile(y.reshape(shape![1, DELTA_VALUE_COLUMNS]));
+            store_values::<T, 1, DELTA_VALUE_COLUMNS>(
+                out,
+                result,
+                row,
+                head * V + column * DELTA_VALUE_COLUMNS,
+                VH * V,
+            );
+            let snap_dst = snap_base.offset_tile(
+                offsets + (row * step_stride).broadcast(shape![K, DELTA_VALUE_COLUMNS]),
+            );
+            store_ptr_tko(
+                snap_dst,
+                s,
+                ordering::Weak,
+                None::<scope::TileBlock>,
+                None,
+                None,
+                Latency::<1>,
+            );
+        }
     }
 
     #[cutile::entry()]

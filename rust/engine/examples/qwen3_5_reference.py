@@ -123,7 +123,7 @@ def save_weights(path: Path, weights: dict[str, torch.Tensor]) -> None:
             file.write(chunk)
 
 
-def tiny(directory: Path, tokenizer_source: Path) -> None:
+def tiny(directory: Path, tokenizer_source: Path, include_mtp: bool = False) -> None:
     artifacts = Path(__file__).resolve().parent.parent / "artifacts" / "qwen3_5"
     if not directory.resolve().is_relative_to(artifacts):
         raise ValueError("Tiny fixtures must be written under rust/engine/artifacts/qwen3_5")
@@ -133,7 +133,9 @@ def tiny(directory: Path, tokenizer_source: Path) -> None:
     c.update(hidden_size=128, num_hidden_layers=4, num_attention_heads=2, num_key_value_heads=1,
              linear_num_key_heads=1, linear_num_value_heads=2, num_experts=4, num_experts_per_tok=2,
              moe_intermediate_size=128, shared_expert_intermediate_size=256,
-             layer_types=["linear_attention"]*3+["full_attention"])
+             layer_types=["linear_attention"]*3+["full_attention"],
+             mtp_num_hidden_layers=1 if include_mtp else 0,
+             mtp_use_dedicated_embeddings=False)
     (directory/"config.json").write_text(json.dumps(config))
     shutil.copyfile(tokenizer_source/"tokenizer.json", directory/"tokenizer.json")
     torch.manual_seed(20261108)
@@ -164,11 +166,35 @@ def tiny(directory: Path, tokenizer_source: Path) -> None:
                             "shared_expert.gate_proj.weight": (256,128), "shared_expert.up_proj.weight": (256,128),
                             "shared_expert.down_proj.weight": (128,256), "shared_expert_gate.weight": (1,128)}.items():
             add(f"{p}.mlp.{name}", shape)
+    if include_mtp:
+        add("mtp.pre_fc_norm_embedding.weight", (128,))
+        add("mtp.pre_fc_norm_hidden.weight", (128,))
+        add("mtp.norm.weight", (128,))
+        add("mtp.fc.weight", (128, 256))
+        p = "mtp.layers.0"
+        add(f"{p}.input_layernorm.weight", (128,))
+        add(f"{p}.post_attention_layernorm.weight", (128,))
+        for name, shape in {"q_proj.weight": (1024,128), "k_proj.weight": (256,128), "v_proj.weight": (256,128),
+                            "o_proj.weight": (128,512), "q_norm.weight": (256,), "k_norm.weight": (256,)}.items():
+            add(f"{p}.self_attn.{name}", shape)
+        for name, shape in {"gate.weight": (4,128), "shared_expert.gate_proj.weight": (256,128),
+                            "shared_expert.up_proj.weight": (256,128), "shared_expert.down_proj.weight": (128,256),
+                            "shared_expert_gate.weight": (1,128)}.items():
+            add(f"{p}.mlp.{name}", shape)
+        for e in range(4):
+            add(f"{p}.mlp.experts.{e}.gate_proj.weight", (128, 128))
+            add(f"{p}.mlp.experts.{e}.up_proj.weight", (128, 128))
+            add(f"{p}.mlp.experts.{e}.down_proj.weight", (128, 128))
     save_weights(directory/"model.safetensors", weights)
 
 
 @torch.inference_mode()
-def reference(directory: Path, ids: list[int], device: str, trace_dir: Path | None = None) -> torch.Tensor:
+def reference_with_hidden(
+    directory: Path,
+    ids: list[int],
+    device: str,
+    trace_dir: Path | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
     c = json.loads((directory/"config.json").read_text())["text_config"]
     weights = Weights(directory, device)
     x = F.embedding(torch.tensor(ids, device=device), weights.get("model.language_model.embed_tokens.weight"))
@@ -282,13 +308,127 @@ def reference(directory: Path, ids: list[int], device: str, trace_dir: Path | No
         x = x + (routed.to(x.dtype)+shared)
         capture(x,layer,"hidden")
         print(f"reference layer {layer+1}/{len(c['layer_types'])}",flush=True)
-    return F.linear(norm(x[-1:],weights.get("model.language_model.norm.weight")).float(),weights.get("lm_head.weight").float())[0].cpu()
+    final_hidden = norm(x, weights.get("model.language_model.norm.weight"))
+    logits = F.linear(final_hidden[-1:].float(), weights.get("lm_head.weight").float())[0].cpu()
+    return logits, final_hidden
+
+
+@torch.inference_mode()
+def mtp_reference(
+    directory: Path,
+    ids: list[int],
+    device: str,
+    mtp_steps: int,
+    trace_dir: Path | None = None,
+) -> tuple[torch.Tensor, list[int], list[torch.Tensor]]:
+    """Run target prefill + chained built-in MTP draft steps (matching SGLang NEXTN)."""
+    target_logits, target_hidden = reference_with_hidden(directory, ids, device, trace_dir)
+    next_token = int(target_logits.argmax().item())
+    c = json.loads((directory / "config.json").read_text())["text_config"]
+    weights = Weights(directory, device)
+    eps = c["rms_norm_eps"]
+    embed_w = weights.get("model.language_model.embed_tokens.weight")
+    lm_head_w = weights.get("lm_head.weight").float()
+    pre_emb_w = weights.get("mtp.pre_fc_norm_embedding.weight")
+    pre_hid_w = weights.get("mtp.pre_fc_norm_hidden.weight")
+    fc_w = weights.get("mtp.fc.weight")
+    mtp_norm_w = weights.get("mtp.norm.weight")
+    p = "mtp.layers.0"
+
+    def norm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        return (x.float() * torch.rsqrt(x.float().square().mean(-1, keepdim=True) + eps) * (1 + w.float())).to(x.dtype)
+
+    def proj(inp: torch.Tensor, name: str) -> torch.Tensor:
+        w = weights.get(name)
+        if w.dtype == torch.float8_e4m3fn:
+            s = weights.get(f"{name}_scale_inv")
+            return block_fp8_linear(inp, w, s, inp.dtype)
+        return F.linear(inp, w)
+
+    qh, kvh, d = c["num_attention_heads"], c["num_key_value_heads"], c["head_dim"]
+    freq = c["rope_parameters"]["rope_theta"] ** (-torch.arange(0, 64, 2, device=device).float() / 64)
+    k_cache: torch.Tensor | None = None
+    v_cache: torch.Tensor | None = None
+
+    def mtp_forward(step_ids: list[int], step_hidden: torch.Tensor, start_pos: int) -> tuple[torch.Tensor, torch.Tensor]:
+        nonlocal k_cache, v_cache
+        emb = F.embedding(torch.tensor(step_ids, device=device), embed_w)
+        fused = torch.cat([norm(emb, pre_emb_w), norm(step_hidden, pre_hid_w)], dim=-1)
+        x = F.linear(fused, fc_w)
+        n = norm(x, weights.get(f"{p}.input_layernorm.weight"))
+        q, gate = proj(n, f"{p}.self_attn.q_proj.weight").reshape(-1, qh, 2 * d).chunk(2, -1)
+        q = norm(q, weights.get(f"{p}.self_attn.q_norm.weight"))
+        k = norm(proj(n, f"{p}.self_attn.k_proj.weight").reshape(-1, kvh, d), weights.get(f"{p}.self_attn.k_norm.weight"))
+        v = proj(n, f"{p}.self_attn.v_proj.weight").reshape(-1, kvh, d)
+        pos = torch.arange(start_pos, start_pos + len(step_ids), device=device).float()[:, None]
+        angle = pos * freq
+        co = torch.cat([angle, angle], -1).cos().to(x.dtype)[:, None, :]
+        si = torch.cat([angle, angle], -1).sin().to(x.dtype)[:, None, :]
+
+        def rope(t: torch.Tensor) -> torch.Tensor:
+            first = t[..., :64]
+            rotated = torch.cat([-first[..., 32:], first[..., :32]], -1)
+            return torch.cat([first * co + rotated * si, t[..., 64:]], -1)
+
+        q, k = rope(q), rope(k)
+        k_cache = k if k_cache is None else torch.cat([k_cache, k], dim=0)
+        v_cache = v if v_cache is None else torch.cat([v_cache, v], dim=0)
+        k_rep = k_cache.repeat_interleave(qh // kvh, dim=1)
+        v_rep = v_cache.repeat_interleave(qh // kvh, dim=1)
+        scores = torch.einsum("thd,shd->hts", q.float(), k_rep.float()) / math.sqrt(d)
+        q_pos = torch.arange(start_pos, start_pos + len(step_ids), device=device)[:, None]
+        k_pos = torch.arange(k_cache.shape[0], device=device)[None, :]
+        scores.masked_fill_(k_pos > q_pos, -torch.inf)
+        attended = torch.einsum("hts,shd->thd", scores.softmax(-1), v_rep.float()).to(x.dtype)
+        mixed = proj((attended * gate.sigmoid()).flatten(1), f"{p}.self_attn.o_proj.weight")
+        x = x + mixed
+        n = norm(x, weights.get(f"{p}.post_attention_layernorm.weight"))
+        router = proj(n, f"{p}.mlp.gate.weight")
+        selected = router.float().argsort(dim=-1, descending=True, stable=True)[:, : c["num_experts_per_tok"]]
+        scores_m = router.float().softmax(-1).gather(-1, selected)
+        scores_m = (scores_m / scores_m.sum(-1, keepdim=True)).to(x.dtype)
+        routed = torch.zeros_like(n, dtype=torch.float32)
+        for token in range(len(step_ids)):
+            for rank in range(c["num_experts_per_tok"]):
+                expert = int(selected[token, rank].item())
+                g = proj(n[token : token + 1], f"{p}.mlp.experts.{expert}.gate_proj.weight").squeeze(0)
+                u = proj(n[token : token + 1], f"{p}.mlp.experts.{expert}.up_proj.weight").squeeze(0)
+                out = proj((F.silu(g) * u).unsqueeze(0), f"{p}.mlp.experts.{expert}.down_proj.weight").squeeze(0)
+                routed[token] += (out * scores_m[token, rank]).float()
+        g = proj(n, f"{p}.mlp.shared_expert.gate_proj.weight")
+        u = proj(n, f"{p}.mlp.shared_expert.up_proj.weight")
+        shared_out = proj(F.silu(g) * u, f"{p}.mlp.shared_expert.down_proj.weight")
+        shared_out *= proj(n, f"{p}.mlp.shared_expert_gate.weight").sigmoid()
+        x = x + (routed.to(x.dtype) + shared_out)
+        out_hidden = norm(x[-1:], mtp_norm_w)
+        out_logits = F.linear(out_hidden.float(), lm_head_w)[0].cpu()
+        return out_hidden, out_logits
+
+    # Draft extend after prefill: shifted ids [ids[1:], next_token] at positions 0..len(ids).
+    extend_ids = ids[1:] + [next_token]
+    h_mtp, logits_1 = mtp_forward(extend_ids, target_hidden, 0)
+    draft_tokens = [int(logits_1.argmax().item())]
+    draft_logits = [logits_1]
+    pos = len(ids)
+    for _ in range(1, mtp_steps):
+        h_mtp, logits_k = mtp_forward([draft_tokens[-1]], h_mtp, pos)
+        draft_tokens.append(int(logits_k.argmax().item()))
+        draft_logits.append(logits_k)
+        pos += 1
+    return target_logits, [next_token] + draft_tokens, draft_logits
+
+
+def reference(directory: Path, ids: list[int], device: str, trace_dir: Path | None = None) -> torch.Tensor:
+    logits, _ = reference_with_hidden(directory, ids, device, trace_dir)
+    return logits
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model-dir",type=Path,required=True)
     parser.add_argument("--tiny-from",type=Path)
+    parser.add_argument("--include-mtp",action="store_true")
+    parser.add_argument("--mtp-steps",type=int,default=0)
     parser.add_argument("--ids",default="1,7,9,3,12")
     parser.add_argument("--device",default="cpu",choices=["cpu","cuda"])
     parser.add_argument("--trace-dir",type=Path)
@@ -300,11 +440,27 @@ def main() -> None:
     torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
     torch.backends.cuda.matmul.allow_tf32 = False
     if args.tiny_from:
-        tiny(args.model_dir,args.tiny_from)
+        tiny(args.model_dir,args.tiny_from,include_mtp=args.include_mtp)
     ids = [int(s) for s in args.ids.split(",")]
-    logits = reference(args.model_dir,ids,args.device,args.trace_dir)
-    args.output.write_bytes(logits.numpy().tobytes())
-    print(json.dumps({"ids":ids,"argmax":logits.argmax().item(),"max_logit":logits.max().item()}))
+    if args.mtp_steps > 0:
+        target_logits, tokens, draft_logits = mtp_reference(
+            args.model_dir, ids, args.device, args.mtp_steps, args.trace_dir
+        )
+        args.output.write_bytes(target_logits.numpy().tobytes())
+        for idx, d_logits in enumerate(draft_logits, start=1):
+            path = args.output.with_name(f"{args.output.stem}.mtp{idx}{args.output.suffix}")
+            path.write_bytes(d_logits.numpy().tobytes())
+        print(json.dumps({
+            "ids": ids,
+            "target_token": tokens[0],
+            "draft_tokens": tokens[1:],
+            "target_max_logit": target_logits.max().item(),
+            "draft_max_logits": [dl.max().item() for dl in draft_logits],
+        }))
+    else:
+        logits = reference(args.model_dir,ids,args.device,args.trace_dir)
+        args.output.write_bytes(logits.numpy().tobytes())
+        print(json.dumps({"ids":ids,"argmax":logits.argmax().item(),"max_logit":logits.max().item()}))
 
 
 if __name__ == "__main__":

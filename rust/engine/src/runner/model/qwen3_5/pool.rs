@@ -194,6 +194,19 @@ impl<T: WeightElement + ElementType> KVPool for Qwen3_5StatePool<T> {
     fn release_state(&self, state: Self::ContextState) {
         drop(state);
     }
+    fn truncate(&self, state: &mut Self::ContextState, new_len: usize) -> Result<()> {
+        self.validate_state(state)?;
+        if let Some(context) = state.context.as_mut() {
+            context
+                .truncate(new_len)
+                .map_err(|e| KVPoolError::InvalidInput(e.to_string()))?;
+        } else if new_len != 0 {
+            return Err(KVPoolError::InvalidInput(
+                "cannot truncate uninitialized hybrid state to nonzero length".into(),
+            ));
+        }
+        self.kv.truncate(&mut state.kv, new_len)
+    }
     fn metrics(&self) -> KVPoolMetrics {
         let mut metrics = self.kv.metrics();
         let recurrent = self.initialized.load(Ordering::Relaxed) * self.recurrent_bytes;

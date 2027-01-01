@@ -2512,4 +2512,65 @@ mod tests {
         assert_eq!(pool.metrics(), initial);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn qwen3_5_fp8_mtp_speculative_matches_greedy_baseline() -> Result<()> {
+        use crate::runner::{
+            kv_pool::{KVContext, KVPool},
+            model::{
+                CausalModel, ModelInput, Qwen3_5Engine, Qwen3_5StatePool, SpeculativeConfig,
+            },
+        };
+        use tempfile::TempDir;
+
+        let _gpu = crate::runner::GPU_TEST_LOCK.lock().await;
+        let policy = cuda_async::device_context::global_policy(0)?;
+        let fp8_dir = TempDir::new()?;
+        write_synthetic_qwen3_5_fixture(fp8_dir.path(), true, true, true)?;
+
+        let engine = Qwen3_5Engine::<bf16>::load_with_mtp(fp8_dir.path(), &policy).await?;
+        assert!(engine.config().is_fp8());
+        assert!(engine.has_mtp());
+        assert!(engine.mtp_weight_bytes() > 0);
+        let pool = Qwen3_5StatePool::new(&engine, engine.kv_pool_config(32)?, &policy).await?;
+        let initial = pool.metrics();
+
+        let prompt = vec![1u32, 7, 19, 42];
+        let mut baseline = Vec::with_capacity(8);
+        {
+            let mut kv = KVContext::new(pool.clone())?;
+            let mut history = prompt.clone();
+            for _ in 0..8 {
+                let mut out = engine
+                    .forward(
+                        &mut [ModelInput {
+                            token_ids: history.as_slice().into(),
+                            kv: &mut kv,
+                        }],
+                        policy.clone(),
+                    )
+                    .await;
+                let tok = out.pop().unwrap()?.read().await?;
+                baseline.push(tok);
+                history.push(tok);
+            }
+            kv.release();
+        }
+        assert_eq!(pool.metrics(), initial);
+
+        let cfg = SpeculativeConfig::default(); // K = 3
+        let mut kv = KVContext::new(pool.clone())?;
+        let mut session = engine.new_speculative_session(32, cfg).await?;
+        let mut history = prompt.clone();
+        let spec = engine
+            .generate_speculative_pooled(&mut kv, &mut session, &mut history, 8, cfg, None)
+            .await?;
+        assert_eq!(
+            spec.tokens, baseline,
+            "FP8 MTP speculative decoding diverged from FP8 greedy baseline"
+        );
+        kv.release();
+        assert_eq!(pool.metrics(), initial);
+        Ok(())
+    }
 }

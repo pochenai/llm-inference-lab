@@ -72,7 +72,9 @@ use super::{
         GraphData, SharedMoeGraph, SharedMoeLayerGraph,
     },
     kernels,
+    mtp::{MtpState, MtpWeights},
     parallel::{Partition, Replicas},
+    speculative::GdnVerifySnapshots,
     state::{retained_pointer, AttentionView, Qwen3_5Context, Qwen3_5ExecutionView},
     weights::{Fp8BlockWeight, FrozenWeight, LinearWeight},
     workspace::{Scratch, ScratchTensor, WorkspaceMetrics, WorkspacePool},
@@ -87,42 +89,42 @@ use crate::runner::{
     },
 };
 
-type Weight<T> = FrozenWeight<T>;
-type Norm = Weight<f32>;
+pub(super) type Weight<T> = FrozenWeight<T>;
+pub(super) type Norm = Weight<f32>;
 
-struct Delta<T: DType> {
-    qkv: LinearWeight<T>,
-    z: LinearWeight<T>,
-    ab: LinearWeight<T>,
-    out: LinearWeight<T>,
-    conv: Weight<T>,
-    a_log: Norm,
-    dt: Norm,
-    norm: Norm,
+pub(super) struct Delta<T: DType> {
+    pub qkv: LinearWeight<T>,
+    pub z: LinearWeight<T>,
+    pub ab: LinearWeight<T>,
+    pub out: LinearWeight<T>,
+    pub conv: Weight<T>,
+    pub a_log: Norm,
+    pub dt: Norm,
+    pub norm: Norm,
 }
-struct Attention<T: DType> {
-    q: LinearWeight<T>,
-    k: LinearWeight<T>,
-    v: LinearWeight<T>,
-    out: LinearWeight<T>,
-    q_norm: Norm,
-    k_norm: Norm,
+pub(super) struct Attention<T: DType> {
+    pub q: LinearWeight<T>,
+    pub k: LinearWeight<T>,
+    pub v: LinearWeight<T>,
+    pub out: LinearWeight<T>,
+    pub q_norm: Norm,
+    pub k_norm: Norm,
 }
-enum Mixer<T: DType> {
+pub(super) enum Mixer<T: DType> {
     Delta(Delta<T>),
     Attention(Attention<T>),
 }
-struct Layer<T: DType> {
-    input_norm: Norm,
-    post_norm: Norm,
-    mixer: Mixer<T>,
-    router: LinearWeight<T>,
-    gate_up: LinearWeight<T>,
-    down: LinearWeight<T>,
-    shared_gate: LinearWeight<T>,
-    shared_up: LinearWeight<T>,
-    shared_down: LinearWeight<T>,
-    shared_router: LinearWeight<T>,
+pub(super) struct Layer<T: DType> {
+    pub input_norm: Norm,
+    pub post_norm: Norm,
+    pub mixer: Mixer<T>,
+    pub router: LinearWeight<T>,
+    pub gate_up: LinearWeight<T>,
+    pub down: LinearWeight<T>,
+    pub shared_gate: LinearWeight<T>,
+    pub shared_up: LinearWeight<T>,
+    pub shared_down: LinearWeight<T>,
+    pub shared_router: LinearWeight<T>,
 }
 struct SharedMoeBuffers<T: DType> {
     input: Tensor<T>,
@@ -131,36 +133,49 @@ struct SharedMoeBuffers<T: DType> {
     gate: Tensor<T>,
     bias: Tensor<T>,
 }
+/// Head extraction mode for `compute_with_head`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum HeadMode {
+    /// Standard decode/prefill: compute logits/argmax for the last row only.
+    LastOnly,
+    /// MTP prefill seed: return all rows' post-norm hidden states plus last-row logits/argmax.
+    LastLogitsAllHidden,
+    /// Speculative verify: compute post-norm hidden states, logits, and argmax for every row.
+    AllLogitsAllHidden,
+}
+
 /// Typed text backbone; T selects floating-point weight/activation/state storage.
 /// Norm metadata, reductions, recurrence and diagnostic logits remain FP32.
 pub struct Qwen3_5Engine<T: DType = bf16> {
     config: Qwen3_5Config,
-    local_config: Qwen3_5Config,
+    pub(super) local_config: Qwen3_5Config,
     pub(super) partition: Partition,
     collective: Option<Arc<Collective>>,
     expert_collective: Option<Arc<Collective>>,
     tokenizer: Tokenizer,
-    embedding: Weight<T>,
+    pub(super) embedding: Weight<T>,
     layers: Vec<Layer<T>>,
     layer_ranges: Vec<CString>,
     norm: Norm,
     lm_head: LinearWeight<T>,
     frequencies: Norm,
     eos: Vec<u32>,
+    pub(super) mtp: Option<MtpWeights<T>>,
     pub(super) policy: Arc<dyn SchedulingPolicy>,
     pub(super) owner: Arc<()>,
     weight_bytes: usize,
-    workspaces: Arc<WorkspacePool<T>>,
+    pub(super) workspaces: Arc<WorkspacePool<T>>,
+    pub(super) mtp_workspaces: Arc<WorkspacePool<T>>,
     pub(super) graphs: Option<DecodeGraphs<T>>,
-    uploads: Arc<crate::runner::upload::UploadPool<u32>>,
-    readbacks: crate::runner::model::readback::ReadbackCache<f32>,
-    token_readbacks: crate::runner::model::readback::ReadbackCache<i32>,
+    pub(super) uploads: Arc<crate::runner::upload::UploadPool<u32>>,
+    pub(super) readbacks: crate::runner::model::readback::ReadbackCache<f32>,
+    pub(super) token_readbacks: crate::runner::model::readback::ReadbackCache<i32>,
     pub(super) state_readbacks: crate::runner::model::readback::ReadbackCache<u8>,
 }
 
 impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
     pub async fn load(path: &Path, policy: &Arc<dyn SchedulingPolicy>) -> Result<Self> {
-        Self::load_partition(
+        Self::load_partition_inner(
             path,
             policy,
             Partition {
@@ -172,6 +187,27 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
             None,
             None,
             &mut Replicas::default(),
+            false,
+        )
+        .await
+    }
+
+    /// Load the single-GPU backbone together with the built-in 1-layer MTP head
+    /// (`mtp.*`) for W14 speculative decoding. Supports both BF16 and FP8 checkpoints.
+    pub async fn load_with_mtp(path: &Path, policy: &Arc<dyn SchedulingPolicy>) -> Result<Self> {
+        Self::load_partition_inner(
+            path,
+            policy,
+            Partition {
+                size: 1,
+                attention_size: 1,
+                rank: 0,
+                ep_size: 1,
+            },
+            None,
+            None,
+            &mut Replicas::default(),
+            true,
         )
         .await
     }
@@ -190,6 +226,27 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
         collective: Option<Arc<Collective>>,
         expert_collective: Option<Arc<Collective>>,
         replicas: &mut Replicas<T>,
+    ) -> Result<Self> {
+        Self::load_partition_inner(
+            path,
+            policy,
+            partition,
+            collective,
+            expert_collective,
+            replicas,
+            false,
+        )
+        .await
+    }
+
+    async fn load_partition_inner(
+        path: &Path,
+        policy: &Arc<dyn SchedulingPolicy>,
+        partition: Partition,
+        collective: Option<Arc<Collective>>,
+        expert_collective: Option<Arc<Collective>>,
+        replicas: &mut Replicas<T>,
+        load_mtp: bool,
     ) -> Result<Self> {
         let loader = WeightLoader::new(path)?;
         let config: Qwen3_5Config = loader.config()?;
@@ -751,6 +808,248 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                 CString::new(format!("qwen3_5.layer.{index}")).expect("layer label has no NUL")
             })
             .collect();
+        let mtp = if load_mtp {
+            ensure!(
+                partition.size == 1 && partition.ep_size == 1 && partition.attention_size == 1,
+                "MTP loading is currently supported only on single-GPU rank layout"
+            );
+            let contract = fp8::inspect_mtp_contract(&loader, &config)?.ok_or_else(|| {
+                anyhow::anyhow!("checkpoint does not declare built-in MTP weights")
+            })?;
+            ensure!(
+                contract.num_hidden_layers == 1,
+                "expected 1 MTP hidden layer, got {}",
+                contract.num_hidden_layers
+            );
+            ensure!(
+                !c.mtp_use_dedicated_embeddings.unwrap_or(false),
+                "dedicated MTP embeddings are not supported"
+            );
+            let mut mtp_bytes = 0usize;
+            let pre_fc_norm_embedding = weight::<f32>(
+                &loader,
+                "mtp.pre_fc_norm_embedding.weight",
+                &[h],
+                policy,
+                &mut mtp_bytes,
+                partition,
+                &config.text_config,
+                &mut replicas.norms,
+            )
+            .await?;
+            let pre_fc_norm_hidden = weight::<f32>(
+                &loader,
+                "mtp.pre_fc_norm_hidden.weight",
+                &[h],
+                policy,
+                &mut mtp_bytes,
+                partition,
+                &config.text_config,
+                &mut replicas.norms,
+            )
+            .await?;
+            let mtp_norm = weight::<f32>(
+                &loader,
+                "mtp.norm.weight",
+                &[h],
+                policy,
+                &mut mtp_bytes,
+                partition,
+                &config.text_config,
+                &mut replicas.norms,
+            )
+            .await?;
+            let fc = linear_weight(
+                &loader,
+                "mtp.fc.weight",
+                [h, 2 * h],
+                policy,
+                &mut mtp_bytes,
+                partition,
+                &config,
+                replicas,
+            )
+            .await?;
+            let mp = "mtp.layers.0";
+            let mtp_attn = Attention {
+                q: linear_weight(
+                    &loader,
+                    &format!("{mp}.self_attn.q_proj.weight"),
+                    [c.num_attention_heads * GATED_QUERY_HEAD_DIM, h],
+                    policy,
+                    &mut mtp_bytes,
+                    partition,
+                    &config,
+                    replicas,
+                )
+                .await?,
+                k: linear_weight(
+                    &loader,
+                    &format!("{mp}.self_attn.k_proj.weight"),
+                    [c.num_key_value_heads * ATTENTION_HEAD_DIM, h],
+                    policy,
+                    &mut mtp_bytes,
+                    partition,
+                    &config,
+                    replicas,
+                )
+                .await?,
+                v: linear_weight(
+                    &loader,
+                    &format!("{mp}.self_attn.v_proj.weight"),
+                    [c.num_key_value_heads * ATTENTION_HEAD_DIM, h],
+                    policy,
+                    &mut mtp_bytes,
+                    partition,
+                    &config,
+                    replicas,
+                )
+                .await?,
+                out: linear_weight(
+                    &loader,
+                    &format!("{mp}.self_attn.o_proj.weight"),
+                    [h, c.num_attention_heads * ATTENTION_HEAD_DIM],
+                    policy,
+                    &mut mtp_bytes,
+                    partition,
+                    &config,
+                    replicas,
+                )
+                .await?,
+                q_norm: weight::<f32>(
+                    &loader,
+                    &format!("{mp}.self_attn.q_norm.weight"),
+                    &[ATTENTION_HEAD_DIM],
+                    policy,
+                    &mut mtp_bytes,
+                    partition,
+                    &config.text_config,
+                    &mut replicas.norms,
+                )
+                .await?,
+                k_norm: weight::<f32>(
+                    &loader,
+                    &format!("{mp}.self_attn.k_norm.weight"),
+                    &[ATTENTION_HEAD_DIM],
+                    policy,
+                    &mut mtp_bytes,
+                    partition,
+                    &config.text_config,
+                    &mut replicas.norms,
+                )
+                .await?,
+            };
+            let (mtp_gate_up, mtp_down) = load_experts(
+                &loader,
+                mp,
+                local_experts,
+                i,
+                h,
+                policy,
+                &mut mtp_bytes,
+                partition,
+                &config,
+                replicas,
+            )
+            .await?;
+            let mtp_layer = Layer {
+                input_norm: weight::<f32>(
+                    &loader,
+                    &format!("{mp}.input_layernorm.weight"),
+                    &[h],
+                    policy,
+                    &mut mtp_bytes,
+                    partition,
+                    &config.text_config,
+                    &mut replicas.norms,
+                )
+                .await?,
+                post_norm: weight::<f32>(
+                    &loader,
+                    &format!("{mp}.post_attention_layernorm.weight"),
+                    &[h],
+                    policy,
+                    &mut mtp_bytes,
+                    partition,
+                    &config.text_config,
+                    &mut replicas.norms,
+                )
+                .await?,
+                mixer: Mixer::Attention(mtp_attn),
+                router: linear_weight(
+                    &loader,
+                    &format!("{mp}.mlp.gate.weight"),
+                    [c.num_experts, h],
+                    policy,
+                    &mut mtp_bytes,
+                    partition,
+                    &config,
+                    replicas,
+                )
+                .await?,
+                gate_up: mtp_gate_up,
+                down: mtp_down,
+                shared_gate: linear_weight(
+                    &loader,
+                    &format!("{mp}.mlp.shared_expert.gate_proj.weight"),
+                    [sh, h],
+                    policy,
+                    &mut mtp_bytes,
+                    partition,
+                    &config,
+                    replicas,
+                )
+                .await?,
+                shared_up: linear_weight(
+                    &loader,
+                    &format!("{mp}.mlp.shared_expert.up_proj.weight"),
+                    [sh, h],
+                    policy,
+                    &mut mtp_bytes,
+                    partition,
+                    &config,
+                    replicas,
+                )
+                .await?,
+                shared_down: linear_weight(
+                    &loader,
+                    &format!("{mp}.mlp.shared_expert.down_proj.weight"),
+                    [h, sh],
+                    policy,
+                    &mut mtp_bytes,
+                    partition,
+                    &config,
+                    replicas,
+                )
+                .await?,
+                shared_router: linear_weight(
+                    &loader,
+                    &format!("{mp}.mlp.shared_expert_gate.weight"),
+                    [1, h],
+                    policy,
+                    &mut mtp_bytes,
+                    partition,
+                    &config,
+                    replicas,
+                )
+                .await?,
+            };
+            Some(MtpWeights {
+                pre_fc_norm_embedding,
+                pre_fc_norm_hidden,
+                fc,
+                layer: mtp_layer,
+                norm: mtp_norm,
+                weight_bytes: mtp_bytes,
+            })
+        } else {
+            None
+        };
+        let workspaces = if mtp.is_some() {
+            Arc::new(WorkspacePool::with_max_idle(4))
+        } else {
+            Arc::default()
+        };
         Ok(Self {
             layer_ranges,
             config,
@@ -765,10 +1064,12 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
             lm_head,
             frequencies,
             eos,
+            mtp,
             policy: policy.clone(),
             owner: Arc::new(()),
             weight_bytes,
-            workspaces: Arc::default(),
+            workspaces,
+            mtp_workspaces: Arc::new(WorkspacePool::with_max_idle(4)),
             graphs: None,
             uploads: Arc::default(),
             readbacks: Default::default(),
@@ -807,8 +1108,27 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
     pub fn weight_bytes(&self) -> usize {
         self.weight_bytes
     }
+    pub fn has_mtp(&self) -> bool {
+        self.mtp.is_some()
+    }
+    pub fn mtp_weight_bytes(&self) -> usize {
+        self.mtp.as_ref().map_or(0, |m| m.weight_bytes)
+    }
+    pub fn mtp_workspace_metrics(&self) -> WorkspaceMetrics {
+        self.mtp_workspaces.metrics()
+    }
+    pub async fn new_mtp_state(&self, max_seq_len: usize) -> Result<MtpState<T>> {
+        ensure!(self.mtp.is_some(), "MTP weights are not loaded");
+        self.validate_max_seq_len(max_seq_len)?;
+        let config = self.local_config.text_config.clone();
+        with_context(move |exec| {
+            value(unsafe { MtpState::allocate(&config, max_seq_len, exec) })
+        })
+        .schedule(&self.policy)?
+        .await?
+    }
 
-    fn validate_max_seq_len(&self, max_seq_len: usize) -> Result<()> {
+    pub(super) fn validate_max_seq_len(&self, max_seq_len: usize) -> Result<()> {
         let c = &self.local_config.text_config;
         ensure!(
             max_seq_len > 0
@@ -877,6 +1197,126 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                 },
             )
             .await
+    }
+
+    /// Run target prefill followed by `num_draft_steps` chained built-in MTP
+    /// proposals, returning `(target_token, target_logits, draft_tokens, draft_logits)`.
+    /// Intended for numerical validation against `qwen3_5_reference.py --mtp-steps`.
+    pub async fn prefill_and_draft_with_logits(
+        &self,
+        tokens: &[u32],
+        state: &mut Qwen3_5Context<T>,
+        mtp_state: &mut MtpState<T>,
+        num_draft_steps: usize,
+    ) -> Result<(u32, Vec<f32>, Vec<u32>, Vec<Vec<f32>>)> {
+        ensure!(self.mtp.is_some(), "MTP weights are not loaded");
+        ensure!(num_draft_steps > 0, "num_draft_steps must be positive");
+        ensure!(
+            state.ready_len() == 0 && mtp_state.ready_len() == 0,
+            "prefill_and_draft_with_logits requires fresh contexts"
+        );
+        self.validate_input(tokens)?;
+        state.validate(&self.owner, tokens)?;
+        ensure!(
+            tokens.len() + num_draft_steps <= mtp_state.max_seq_len(),
+            "MTP state capacity too small for prompt + draft steps"
+        );
+
+        let suffix = Arc::new(tokens.to_vec());
+        let (target_token, target_logits, target_hidden) = state
+            .execute(
+                &self.owner,
+                tokens,
+                &self.policy,
+                |view, exec| unsafe {
+                    let mut scratch = self.workspaces.acquire_tagged(suffix.len(), 1, exec)?;
+                    let ids = self.uploads.upload(suffix.clone(), &[suffix.len()], exec)?;
+                    let (logits, token, hidden) = self.compute_with_head(
+                        &ids,
+                        &mut scratch,
+                        Execution::Eager(view),
+                        HeadMode::LastLogitsAllHidden,
+                        None,
+                        exec,
+                    )?;
+                    let (rb_logits, rb_token) = self.enqueue_readback(logits, token, exec)?;
+                    Ok((rb_logits, rb_token, hidden.unwrap()))
+                },
+                |(logits, token, hidden)| {
+                    let next = validate_prediction(token.as_slice()[0], logits.as_slice())?;
+                    Ok((next, logits.as_slice().to_vec(), hidden))
+                },
+            )
+            .await?;
+
+        // Draft extend: shifted tokens [tokens[1..], target_token] with target_hidden at pos 0.
+        let mut extend_ids = Vec::with_capacity(tokens.len());
+        extend_ids.extend_from_slice(&tokens[1..]);
+        extend_ids.push(target_token);
+        let extend_ids = Arc::new(extend_ids);
+        let (d1_logits, d1_token, mut cur_hidden) = with_context(|exec| {
+            value(unsafe {
+                (|| -> Result<_> {
+                    let mut scratch = self.mtp_workspaces.acquire(extend_ids.len(), exec)?;
+                    let ids = self
+                        .uploads
+                        .upload(extend_ids.clone(), &[extend_ids.len()], exec)?;
+                    let out = self.compute_mtp(
+                        &ids,
+                        &target_hidden,
+                        mtp_state,
+                        0,
+                        &mut scratch,
+                        exec,
+                    )?;
+                    let (rb_logits, rb_token) =
+                        self.enqueue_readback(out.logits, out.token, exec)?;
+                    Ok((rb_logits, rb_token, out.hidden))
+                })()
+            })
+        })
+        .schedule(&self.policy)?
+        .await??;
+        mtp_state.set_ready_len(tokens.len())?;
+        let d1 = validate_prediction(d1_token.as_slice()[0], d1_logits.as_slice())?;
+        let mut draft_tokens = Vec::with_capacity(num_draft_steps);
+        let mut draft_logits = Vec::with_capacity(num_draft_steps);
+        draft_tokens.push(d1);
+        draft_logits.push(d1_logits.as_slice().to_vec());
+
+        for step in 1..num_draft_steps {
+            let pos = tokens.len() + step - 1;
+            let step_ids = Arc::new(vec![*draft_tokens.last().unwrap()]);
+            let prev_hidden = cur_hidden;
+            let (dk_logits, dk_token, next_hidden) = with_context(|exec| {
+                value(unsafe {
+                    (|| -> Result<_> {
+                        let mut scratch = self.mtp_workspaces.acquire(1, exec)?;
+                        let ids = self.uploads.upload(step_ids.clone(), &[1], exec)?;
+                        let out = self.compute_mtp(
+                            &ids,
+                            &prev_hidden,
+                            mtp_state,
+                            pos,
+                            &mut scratch,
+                            exec,
+                        )?;
+                        let (rb_logits, rb_token) =
+                            self.enqueue_readback(out.logits, out.token, exec)?;
+                        Ok((rb_logits, rb_token, out.hidden))
+                    })()
+                })
+            })
+            .schedule(&self.policy)?
+            .await??;
+            mtp_state.set_ready_len(pos + 1)?;
+            let dk = validate_prediction(dk_token.as_slice()[0], dk_logits.as_slice())?;
+            draft_tokens.push(dk);
+            draft_logits.push(dk_logits.as_slice().to_vec());
+            cur_hidden = next_hidden;
+        }
+
+        Ok((target_token, target_logits, draft_tokens, draft_logits))
     }
 
     fn capture_shared_moe_graph(&self) -> Result<Option<Arc<SharedMoeGraph<T>>>> {
@@ -1205,6 +1645,20 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
         state: Execution<'_, '_, T>,
         exec: &ExecutionContext,
     ) -> Result<ComputeOutput> {
+        let (logits, token, _) =
+            self.compute_with_head(ids, scratch, state, HeadMode::LastOnly, None, exec)?;
+        Ok((logits, token))
+    }
+
+    pub(super) unsafe fn compute_with_head(
+        &self,
+        ids: &Tensor<u32>,
+        scratch: &mut Scratch<T>,
+        state: Execution<'_, '_, T>,
+        head_mode: HeadMode,
+        mut gdn_snapshots: Option<&mut GdnVerifySnapshots<T>>,
+        exec: &ExecutionContext,
+    ) -> Result<(Tensor<f32>, Tensor<i32>, Option<Tensor<T>>)> {
         scratch.retain(exec)?;
         scratch.reset();
         let (mut eager, graph) = match state {
@@ -1225,6 +1679,7 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
         let h = c.hidden_size;
         let global = &self.config.text_config;
         let mut attention_index = 0;
+        let mut delta_index = 0;
         let mut x = scratch.activation(&[rows, h], exec)?;
         {
             let _range = ScopedRange::new(c"qwen3_5.embedding");
@@ -1266,6 +1721,12 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                     let mut convolved =
                         scratch.activation(&[rows, qkv.shape()[1] as usize], exec)?;
 
+                    let snap_ptrs = if let Some(snaps) = gdn_snapshots.as_deref_mut() {
+                        Some(snaps.layer_ptrs(delta_index, rows, exec)?)
+                    } else {
+                        None
+                    };
+                    delta_index += 1;
                     {
                         let _range = ScopedRange::new(c"qwen3_5.delta.conv");
                         let out = retained_pointer(&mut convolved, exec)?;
@@ -1276,6 +1737,17 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                                 out,
                                 &data.metadata,
                                 index as i32,
+                                &*qkv,
+                                w.conv.clone(),
+                            )
+                            .generics(generics)
+                            .grid(grid)
+                            .execute(exec)?;
+                        } else if let Some(snap) = &snap_ptrs {
+                            kernels::conv_verify(
+                                out,
+                                delta.as_ref().unwrap().conv,
+                                snap.conv,
                                 &*qkv,
                                 w.conv.clone(),
                             )
@@ -1324,6 +1796,20 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                                 out,
                                 &data.metadata,
                                 index as i32,
+                                &*convolved,
+                                &a,
+                                &b,
+                                w.a_log.clone(),
+                                w.dt.clone(),
+                            )
+                            .generics(generics)
+                            .grid(grid)
+                            .execute(exec)?;
+                        } else if let Some(snap) = &snap_ptrs {
+                            kernels::delta_verify(
+                                out,
+                                delta.as_ref().unwrap().recurrent,
+                                snap.recurrent,
                                 &*convolved,
                                 &a,
                                 &b,
@@ -1792,17 +2278,48 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
         }
         let _head = ScopedRange::new(c"qwen3_5.head");
         scratch.head();
-        let mut last = scratch.activation(&[1, h], exec)?;
+        match head_mode {
+            HeadMode::LastOnly => {
+                let mut last = scratch.activation(&[1, h], exec)?;
+                kernels::last_row((&mut last).partition([1, POINTWISE_COLUMNS]), &*x)
+                    .generics(vec![T::DTYPE.to_string()])
+                    .execute(exec)?;
+                let n = normalize(scratch, &*last, self.norm.clone(), c.rms_norm_eps, exec)?;
+                let (logits, token) = self.lm_head_and_argmax(scratch, &*n, exec)?;
+                Ok((logits, token, None))
+            }
+            HeadMode::LastLogitsAllHidden => {
+                let all_normed =
+                    normalize(scratch, &*x, self.norm.clone(), c.rms_norm_eps, exec)?;
+                let mut last = scratch.activation(&[1, h], exec)?;
+                kernels::last_row((&mut last).partition([1, POINTWISE_COLUMNS]), &*all_normed)
+                    .generics(vec![T::DTYPE.to_string()])
+                    .execute(exec)?;
+                let (logits, token) = self.lm_head_and_argmax(scratch, &*last, exec)?;
+                Ok((logits, token, Some(all_normed.escape())))
+            }
+            HeadMode::AllLogitsAllHidden => {
+                let all_normed =
+                    normalize(scratch, &*x, self.norm.clone(), c.rms_norm_eps, exec)?;
+                let (logits, token) = self.lm_head_and_argmax(scratch, &*all_normed, exec)?;
+                Ok((logits, token, Some(all_normed.escape())))
+            }
+        }
+    }
 
-        kernels::last_row((&mut last).partition([1, POINTWISE_COLUMNS]), &*x)
-            .generics(vec![T::DTYPE.to_string()])
-            .execute(exec)?;
-        let n = normalize(scratch, &*last, self.norm.clone(), c.rms_norm_eps, exec)?;
-        let logits = linear_f32(scratch, &*n, self.lm_head.clone(), exec)?;
+    pub(super) unsafe fn lm_head_and_argmax(
+        &self,
+        scratch: &mut Scratch<T>,
+        normed: &Tensor<T>,
+        exec: &ExecutionContext,
+    ) -> Result<(Tensor<f32>, Tensor<i32>)> {
+        let c = &self.local_config.text_config;
+        let rows = normed.shape()[0] as usize;
+        let logits = linear_f32(scratch, normed, self.lm_head.clone(), exec)?;
         let blocks = c.vocab_size.div_ceil(shared::ARGMAX_TILE);
-        let mut maxima = scratch.float(&[1, blocks], exec)?;
-        let mut indices = scratch.integer(&[1, blocks], exec)?;
-        let mut token = scratch.integer(&[1], exec)?;
+        let mut maxima = scratch.float(&[rows, blocks], exec)?;
+        let mut indices = scratch.integer(&[rows, blocks], exec)?;
+        let mut token = scratch.integer(&[rows], exec)?;
         {
             let _range = ScopedRange::new(c"qwen3_5.argmax.blocks");
             shared::argmax_blocks(
@@ -1828,7 +2345,247 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
         Ok((logits.escape(), token.escape()))
     }
 
-    unsafe fn enqueue_readback(
+    /// Execute one eager Full-Attention + MoE decoder layer (shared by `mtp.layers.0`).
+    pub(super) unsafe fn run_eager_attention_moe_layer(
+        &self,
+        scratch: &mut Scratch<T>,
+        x: &mut ScratchTensor<T, T>,
+        residual: &mut ScratchTensor<T, T>,
+        layer: &Layer<T>,
+        start_pos: usize,
+        store_kv: impl FnOnce(&Tensor<T>, &Tensor<T>) -> Result<AttentionView<T>>,
+        exec: &ExecutionContext,
+    ) -> Result<()> {
+        let c = &self.local_config.text_config;
+        let global = &self.config.text_config;
+        let rows = x.shape()[0] as usize;
+        let h = c.hidden_size;
+        let Mixer::Attention(w) = &layer.mixer else {
+            anyhow::bail!("expected FullAttention layer for MTP");
+        };
+
+        let n = normalize(scratch, &**x, layer.input_norm.clone(), c.rms_norm_eps, exec)?;
+        let qn = if w.q.is_fp8() || w.k.is_fp8() || w.v.is_fp8() {
+            Some(quantize_input_1x128(scratch, &n, exec)?)
+        } else {
+            None
+        };
+        let qg = self.mixer_projection(
+            scratch,
+            &n,
+            qn.as_ref(),
+            w.q.clone(),
+            global.num_attention_heads * GATED_QUERY_HEAD_DIM,
+            exec,
+        )?;
+        let raw_k = self.mixer_projection(
+            scratch,
+            &n,
+            qn.as_ref(),
+            w.k.clone(),
+            global.num_key_value_heads * ATTENTION_HEAD_DIM,
+            exec,
+        )?;
+        let raw_v = self.mixer_projection(
+            scratch,
+            &n,
+            qn.as_ref(),
+            w.v.clone(),
+            global.num_key_value_heads * ATTENTION_HEAD_DIM,
+            exec,
+        )?;
+        drop(qn);
+
+        let mut q =
+            scratch.activation(&[rows, c.num_attention_heads * ATTENTION_HEAD_DIM], exec)?;
+        {
+            let out = retained_pointer(&mut q, exec)?;
+            kernels::qk(
+                out,
+                &*qg,
+                w.q_norm.clone(),
+                self.frequencies.clone(),
+                c.rms_norm_eps,
+                start_pos as i32,
+                c.num_attention_heads as i32,
+                0,
+            )
+            .generics(vec![
+                T::DTYPE.to_string(),
+                ATTENTION_HEAD_DIM.to_string(),
+                ROTARY_DIM.to_string(),
+                "true".into(),
+            ])
+            .grid((rows as u32, c.num_attention_heads as u32, 1))
+            .execute(exec)?;
+        }
+        let mut rotated_k =
+            scratch.activation(&[rows, c.num_key_value_heads * ATTENTION_HEAD_DIM], exec)?;
+        {
+            let out = retained_pointer(&mut rotated_k, exec)?;
+            kernels::qk(
+                out,
+                &*raw_k,
+                w.k_norm.clone(),
+                self.frequencies.clone(),
+                c.rms_norm_eps,
+                start_pos as i32,
+                c.num_key_value_heads as i32,
+                0,
+            )
+            .generics(vec![
+                T::DTYPE.to_string(),
+                ATTENTION_HEAD_DIM.to_string(),
+                ROTARY_DIM.to_string(),
+                "false".into(),
+            ])
+            .grid((rows as u32, c.num_key_value_heads as u32, 1))
+            .execute(exec)?;
+        }
+        let cache = store_kv(&*rotated_k, &*raw_v)?;
+        let mut attended =
+            scratch.activation(&[rows, c.num_attention_heads * ATTENTION_HEAD_DIM], exec)?;
+        kernels::gqa_attention(
+            (&mut attended).partition([1, ATTENTION_HEAD_DIM]),
+            &*q,
+            cache.k,
+            cache.v,
+            &*qg,
+            start_pos as i32,
+            cache.table,
+            cache.table_offset as i32,
+        )
+        .generics(vec![
+            T::DTYPE.to_string(),
+            ATTENTION_HEAD_DIM.to_string(),
+            c.num_attention_heads.to_string(),
+            c.num_key_value_heads.to_string(),
+            cache.pooled.to_string(),
+        ])
+        .execute(exec)?;
+        let mixed = self.mixer_output(scratch, &*attended, w.out.clone(), exec)?;
+        add(residual, &**x, &*mixed, exec)?;
+
+        // MoE block (routed + shared).
+        let n = normalize(
+            scratch,
+            &**residual,
+            layer.post_norm.clone(),
+            c.rms_norm_eps,
+            exec,
+        )?;
+        let top = c.num_experts_per_tok;
+        let i = c.moe_intermediate_size;
+        let qn_moe = if layer.gate_up.is_fp8()
+            || layer.shared_gate.is_fp8()
+            || layer.shared_up.is_fp8()
+        {
+            Some(quantize_input_1x128(scratch, &n, exec)?)
+        } else {
+            None
+        };
+        let logits = linear(scratch, &*n, layer.router.clone(), exec)?;
+        let mut selected = scratch.integer(&[rows, top], exec)?;
+        let mut scores = scratch.activation(&[rows, top], exec)?;
+        kernels::route(
+            (&mut selected).partition([1, top]),
+            (&mut scores).partition([1, top]),
+            &*logits,
+        )
+        .generics(vec![
+            T::DTYPE.to_string(),
+            c.num_experts.to_string(),
+            top.to_string(),
+        ])
+        .grid((rows as u32, 1, 1))
+        .execute(exec)?;
+        let mut gu = scratch.activation(&[rows * top, 2 * i], exec)?;
+        expert_project(
+            scratch,
+            &mut gu,
+            &n,
+            qn_moe.as_ref(),
+            layer.gate_up.clone(),
+            &selected,
+            top,
+            self.expert_offset(),
+            exec,
+        )?;
+        let mut activated = scratch.activation(&[rows * top, i], exec)?;
+        kernels::expert_swiglu(
+            (&mut activated).partition([1, POINTWISE_COLUMNS]),
+            &*gu,
+        )
+        .generics(vec![T::DTYPE.to_string(), i.to_string()])
+        .execute(exec)?;
+        let mut routed = scratch.activation(&[rows * top, h], exec)?;
+        expert_project(
+            scratch,
+            &mut routed,
+            &activated,
+            None,
+            layer.down.clone(),
+            &selected,
+            1,
+            self.expert_offset(),
+            exec,
+        )?;
+        let mut shared_act =
+            scratch.activation(&[rows, c.shared_expert_intermediate_size], exec)?;
+        if let (true, Some(sg), Some(su)) = (
+            T::DTYPE == bf16::DTYPE,
+            layer.shared_gate.dense(),
+            layer.shared_up.dense(),
+        ) {
+            kernels::shared_gate_up_vector(
+                (&mut shared_act).partition([1, 4]),
+                &*n,
+                sg.clone(),
+                su.clone(),
+            )
+            .generics(vec![T::DTYPE.to_string(), h.to_string()])
+            .execute(exec)?;
+        } else {
+            let gate = linear_with_prequant(
+                scratch,
+                &n,
+                qn_moe.as_ref(),
+                layer.shared_gate.clone(),
+                exec,
+            )?;
+            let up = linear_with_prequant(
+                scratch,
+                &n,
+                qn_moe.as_ref(),
+                layer.shared_up.clone(),
+                exec,
+            )?;
+            shared::swiglu(
+                (&mut shared_act).partition([1, SHARED_POINTWISE_COLUMNS]),
+                &*gate,
+                &*up,
+            )
+            .generics(vec![T::DTYPE.to_string()])
+            .execute(exec)?;
+        }
+        let shared_out = linear(scratch, &*shared_act, layer.shared_down.clone(), exec)?;
+        let shared_gate = linear(scratch, &*n, layer.shared_router.clone(), exec)?;
+        drop(qn_moe);
+        let mut merged = scratch.activation(&[rows, h], exec)?;
+        kernels::moe_merge(
+            (&mut merged).partition([1, POINTWISE_COLUMNS]),
+            &*routed,
+            &*scores,
+            &*shared_out,
+            &*shared_gate,
+        )
+        .generics(vec![T::DTYPE.to_string(), top.to_string()])
+        .execute(exec)?;
+        add(x, &**residual, &*merged, exec)?;
+        Ok(())
+    }
+
+    pub(super) unsafe fn enqueue_readback(
         &self,
         logits: impl std::borrow::Borrow<Tensor<f32>> + Send + 'static,
         token: impl std::borrow::Borrow<Tensor<i32>> + Send + 'static,
@@ -2100,7 +2857,7 @@ unsafe fn shared_moe_into<T: DType>(
     Ok(())
 }
 
-unsafe fn normalize<T: DType + DeviceCopy>(
+pub(super) unsafe fn normalize<T: DType + DeviceCopy>(
     scratch: &mut Scratch<T>,
     x: &Tensor<T>,
     w: Norm,
@@ -2116,7 +2873,7 @@ unsafe fn normalize<T: DType + DeviceCopy>(
         .execute(exec)?;
     Ok(out)
 }
-unsafe fn linear<T: DType + DeviceCopy>(
+pub(super) unsafe fn linear<T: DType + DeviceCopy>(
     scratch: &mut Scratch<T>,
     x: &Tensor<T>,
     w: LinearWeight<T>,
@@ -2243,7 +3000,7 @@ unsafe fn add<T: DType>(
     Ok(())
 }
 
-fn validate_prediction(token: i32, logits: &[f32]) -> Result<u32> {
+pub(super) fn validate_prediction(token: i32, logits: &[f32]) -> Result<u32> {
     let _range = ScopedRange::new(c"qwen3_5.host_validation");
     ensure!(
         logits.iter().fold(true, |valid, v| valid & v.is_finite()),

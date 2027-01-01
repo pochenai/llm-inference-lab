@@ -60,6 +60,21 @@ impl<T: DType + DeviceCopy + ElementType> Qwen3_5Context<T> {
     pub fn is_valid(&self) -> bool {
         self.valid
     }
+    /// Truncate logical history back to `new_len` on an idle context.
+    /// Callers must separately restore GDN recurrent state for hybrid rollback.
+    pub fn truncate(&mut self, new_len: usize) -> Result<()> {
+        ensure!(
+            self.valid && self.pending.is_none(),
+            "cannot truncate an invalidated or pending hybrid context"
+        );
+        ensure!(
+            new_len <= self.history.len(),
+            "truncate length {new_len} exceeds history length {}",
+            self.history.len()
+        );
+        self.history.truncate(new_len);
+        Ok(())
+    }
 
     /// Caller validates dimensions and retains all allocations on the submission.
     pub(super) unsafe fn allocate(

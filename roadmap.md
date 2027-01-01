@@ -309,7 +309,7 @@ GPUs. Multi-GPU and PD experiments require the corresponding GPU allocation.
 | W11 | Execution domains, model parallelism and replica routing | Done; TP/attention-TP/EP Runner integration, physical 2-GPU NCCL (including 35B BF16), 4-size NCCL bandwidth, and TP=2 vs 2-replica controls validated |
 | W12 | PD disaggregation and whole-state handoff | Done; direct shard copy plan, pre-registered `HostStagingPool`, GPUDirect-ready `TransferBackend` + Mooncake TCP, Runner P/D roles, failure/disconnect tests, and physical 2-GPU 1P1D vs colocated controls validated |
 | W13 | Official Qwen3.5-35B-A3B-FP8 execution | Done; block-scaled `u8` FP8 storage (33.26 GiB single-GPU / 18.50 GiB/GPU TP=2 EP=2), dynamic `1x128` act quant, MTP contract, CUDA Graph, PyTorch 2.8 FP8 (`cos=0.9990`) & W10 BF16 parity validated; decode GEMV follow-up 3.1× (`8.5 ms/tok` single-GPU Graph, [w13.md §6](rust/docs/w13.md)) |
-| W14 | Speculative decoding | Planned; one draft/verify path, state rollback and measured net benefit |
+| W14 | Speculative decoding | Done; built-in 1-layer Qwen3.5 MTP (`K=3` default aligned with SGLang NEXTN), non-destructive GDN intermediate snapshots + O(1) KV rollback, corrected rejection sampling tests; 1.57×–1.72× code / 1.57× prose / honest low-accept `0.85×` at `K=4` / `B=4` `2.05×` on RTX 6000D ([w14.md](rust/docs/w14.md)) |
 | W15 | Hierarchical KV/model-state caching | Planned; bounded GPU/CPU tiers, eviction/reload and recompute comparison |
 | W16 | End-to-end load validation and integrated acceptance | Planned; mixed arrivals, resource cleanup, routing/SLO evaluation, small ablations and one reproducible report |
 
@@ -1176,18 +1176,31 @@ or add tree attention simply to reproduce a full production feature set.
 
 **Acceptance**
 
-- [ ] Implement draft -> batched target verification -> accepted-prefix commit ->
+- [x] Implement draft -> batched target verification -> accepted-prefix commit ->
   rollback/discard of rejected state -> next round. Start with greedy equality;
   cover accept-none, accept-all, partial acceptance, EOS and cancellation.
-- [ ] For hybrid state, restore/replay or snapshot recurrent components correctly;
+  (`rust/engine/src/runner/model/qwen3_5/{mtp.rs,speculative.rs}`; exact
+  PyTorch 2.8 MTP parity `max_abs = 0.000000` on `tiny_mtp`, token-for-token
+  greedy parity on 35B BF16 across `K = 1..4`, plus explicit unit tests for
+  accept-none/partial/accept-all, EOS, multi-turn, and pre/mid cancellation.)
+- [x] For hybrid state, restore/replay or snapshot recurrent components correctly;
   truncating KV alone does not roll back a recurrent layer.
-- [ ] Explain distribution-preserving speculative sampling and validate corrected
+  (`conv_verify` / `delta_verify` non-destructive per-step GDN intermediate
+  snapshots committed via async D2D + O(1) `NaiveKVPool`/`Qwen3_5StatePool`
+  and `MtpState` truncation; bit-exact live-kernel parity verified.)
+- [x] Explain distribution-preserving speculative sampling and validate corrected
   rejection sampling on small distributions. A greedy-only engine path must be
   labeled as such; do not claim stochastic correctness from matching greedy text.
-- [ ] Measure net decode latency/throughput, accepted tokens per verification,
+  (`speculative::sampling` implements Leviathan/Chen corrected rejection
+  sampling verified to `< 0.005` TVD over 200k trials on 1-step & 2-step chains;
+  engine path is explicitly labeled greedy speculative decoding.)
+- [x] Measure net decode latency/throughput, accepted tokens per verification,
   draft/verify cost, state/workspace peak and rollback cost at low/high concurrency.
   Include low-acceptance inputs and a disabled baseline. A speedup is an experimental
   result, not a requirement to hide negative cases.
+  (RTX 6000D 35B BF16 matrix in [w14.md §4](rust/docs/w14.md): `code` up to
+  `1.72×` / `4.56 ms/tok`, `prose` peak `1.57×` at `K=2`, `low_accept`
+  `1.22×` at `K=1` → `0.98×` at `K=3` → `0.85×` at `K=4`, `B=4` `2.05×`.)
 
 References: [Fast Inference from Transformers via Speculative Decoding](https://arxiv.org/abs/2211.17192),
 [Speculative Sampling](https://arxiv.org/abs/2302.01318) and the selected SGLang

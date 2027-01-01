@@ -32,6 +32,7 @@ struct Bank<T: DType> {
 
 struct Workspace<T: DType> {
     rows: usize,
+    tag: u8,
     context: Arc<Context>,
     banks: [Bank<T>; 3],
     bytes: usize,
@@ -39,6 +40,7 @@ struct Workspace<T: DType> {
 
 struct PoolState<T: DType> {
     idle: Vec<Workspace<T>>,
+    max_idle: usize,
     metrics: WorkspaceMetrics,
 }
 
@@ -48,16 +50,21 @@ pub(super) struct WorkspacePool<T: DType> {
 
 impl<T: DType> Default for WorkspacePool<T> {
     fn default() -> Self {
-        Self {
-            state: Mutex::new(PoolState {
-                idle: Vec::new(),
-                metrics: WorkspaceMetrics::default(),
-            }),
-        }
+        Self::with_max_idle(MAX_IDLE)
     }
 }
 
 impl<T: DType> WorkspacePool<T> {
+    pub(super) fn with_max_idle(max_idle: usize) -> Self {
+        Self {
+            state: Mutex::new(PoolState {
+                idle: Vec::new(),
+                max_idle,
+                metrics: WorkspaceMetrics::default(),
+            }),
+        }
+    }
+
     pub(super) fn metrics(&self) -> WorkspaceMetrics {
         self.state.lock().unwrap().metrics
     }
@@ -68,15 +75,29 @@ impl<T: DType> WorkspacePool<T> {
         rows: usize,
         exec: &ExecutionContext,
     ) -> Result<Scratch<T>> {
+        self.acquire_tagged(rows, 0, exec)
+    }
+
+    /// Acquire a workspace distinguished by `(rows, tag)` so distinct head/MTP
+    /// scratch layouts never collide on the same row count.
+    pub(super) unsafe fn acquire_tagged(
+        self: &Arc<Self>,
+        rows: usize,
+        tag: u8,
+        exec: &ExecutionContext,
+    ) -> Result<Scratch<T>> {
         let _range = crate::profiling::ScopedRange::new(c"qwen3_5.workspace.checkout");
         let mut state = self.state.lock().unwrap();
         let workspace = state
             .idle
             .iter()
-            .position(|w| w.rows == rows && w.context.cu_ctx() == exec.context().cu_ctx())
+            .position(|w| {
+                w.rows == rows && w.tag == tag && w.context.cu_ctx() == exec.context().cu_ctx()
+            })
             .map(|index| state.idle.swap_remove(index))
             .unwrap_or_else(|| Workspace {
                 rows,
+                tag,
                 context: exec.context().clone(),
                 bytes: 0,
                 banks: std::array::from_fn(|_| Bank {
@@ -112,7 +133,7 @@ impl<T: DType> Drop for Lease<T> {
         let workspace = self.workspace.get_mut().unwrap().take().unwrap();
         let mut state = self.pool.state.lock().unwrap();
         state.metrics.in_use_workspaces -= 1;
-        if state.idle.len() == MAX_IDLE {
+        if state.idle.len() == state.max_idle {
             let evicted = state.idle.remove(0);
             state.metrics.resident_bytes -= evicted.bytes;
         }
