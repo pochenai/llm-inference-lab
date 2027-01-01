@@ -237,6 +237,15 @@ where
                     }
                 }
             }
+            RunnerCommand::CancelRequest { request_id } => {
+                if let Some(pos) = waiting
+                    .iter()
+                    .position(|req| req.assigned_request_id() == request_id)
+                {
+                    let _ = waiting.remove(pos);
+                    self.fail_client(request_id, EngineError::Cancelled);
+                }
+            }
             RunnerCommand::OpenSession { reply, .. }
             | RunnerCommand::CloseSession { reply, .. } => {
                 let _ = reply.send(Err(EngineError::InvalidInput(

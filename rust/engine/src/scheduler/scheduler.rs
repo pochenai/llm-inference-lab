@@ -11,9 +11,10 @@ use crate::{error::EngineError, types::*};
 use dashmap::DashMap;
 use futures::{stream, Stream, TryStreamExt};
 use std::{
+    num::NonZeroUsize,
     sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc, OnceLock,
     },
     time::Duration,
 };
@@ -25,15 +26,86 @@ use tokio::{
 
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
+pub(super) enum ReplySendError {
+    Full,
+    Closed,
+}
+
+pub(super) enum ReplySender {
+    Unbounded(mpsc::UnboundedSender<Result<Option<LLMResponse>, EngineError>>),
+    Bounded(mpsc::Sender<Result<Option<LLMResponse>, EngineError>>),
+}
+
+impl ReplySender {
+    pub(super) fn try_send_item(
+        &self,
+        item: Result<Option<LLMResponse>, EngineError>,
+    ) -> Result<(), ReplySendError> {
+        match self {
+            Self::Unbounded(tx) => tx.send(item).map_err(|_| ReplySendError::Closed),
+            Self::Bounded(tx) => tx.try_send(item).map_err(|err| match err {
+                mpsc::error::TrySendError::Full(_) => ReplySendError::Full,
+                mpsc::error::TrySendError::Closed(_) => ReplySendError::Closed,
+            }),
+        }
+    }
+}
+
+enum ReplyReceiver {
+    Unbounded(mpsc::UnboundedReceiver<Result<Option<LLMResponse>, EngineError>>),
+    Bounded(mpsc::Receiver<Result<Option<LLMResponse>, EngineError>>),
+}
+
+impl ReplyReceiver {
+    async fn recv(&mut self) -> Option<Result<Option<LLMResponse>, EngineError>> {
+        match self {
+            Self::Unbounded(rx) => rx.recv().await,
+            Self::Bounded(rx) => rx.recv().await,
+        }
+    }
+}
+
+struct InFlightPermit(Arc<AtomicUsize>);
+
+impl Drop for InFlightPermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct DropCancelGuard {
+    request_id: RequestId,
+    command_tx: mpsc::UnboundedSender<RunnerCommand>,
+    active: bool,
+}
+
+impl DropCancelGuard {
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for DropCancelGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = self.command_tx.send(RunnerCommand::CancelRequest {
+                request_id: self.request_id,
+            });
+        }
+    }
+}
+
 /// Invariant: reply/lifecycle metadata only; never retain the prompt, token history,
 /// or buffers whose capacity/backing allocation scales with the full input length.
 /// Full input belongs to the forwarding command; routing retains only capped prefixes.
 pub(super) struct PendingRequest {
-    pub(super) reply_tx: mpsc::UnboundedSender<Result<Option<LLMResponse>, EngineError>>,
+    pub(super) reply_tx: ReplySender,
+    pub(super) terminal_status: Arc<OnceLock<Result<(), EngineError>>>,
     request_id: RequestId,
     pub(super) started: Instant,
     pub(super) first_text: Option<Duration>,
     pub(super) destination: Option<DestinationId>,
+    _in_flight: InFlightPermit,
 }
 
 /// Invariant: per-request bookkeeping must not retain full request inputs, directly
@@ -44,6 +116,10 @@ pub(super) type Requests = Arc<DashMap<RequestId, PendingRequest>>;
 pub struct Scheduler {
     command_tx: mpsc::UnboundedSender<RunnerCommand>,
     requests: Requests,
+    in_flight_count: Arc<AtomicUsize>,
+    max_in_flight_requests: Option<usize>,
+    max_stream_buffer: Option<NonZeroUsize>,
+    cancel_on_drop: bool,
     observers: Arc<[Arc<dyn SchedulerObserver>]>,
     next_id: Arc<AtomicU64>,
     next_session_id: Arc<AtomicU64>,
@@ -95,9 +171,13 @@ impl Scheduler {
         policy: P,
         observers: Vec<Arc<dyn SchedulerObserver>>,
     ) -> Result<Self, EngineError> {
+        let max_in_flight_requests = config.max_in_flight_requests.map(NonZeroUsize::get);
+        let max_stream_buffer = config.max_stream_buffer;
+        let cancel_on_drop = config.cancel_on_drop;
         let state = RoutingState::new(&forwarding.destinations, config)?;
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let requests = Arc::new(DashMap::new());
+        let in_flight_count = Arc::new(AtomicUsize::new(0));
         let observers: Arc<[Arc<dyn SchedulerObserver>]> = observers.into();
         let task_tracker = TaskTracker::new();
         let lifetimes = forwarding
@@ -117,6 +197,7 @@ impl Scheduler {
                     observers: observers.clone(),
                     cancel: cancel_token.clone(),
                     lifetimes,
+                    cancel_on_drop,
                 }
                 .run(),
             )
@@ -125,6 +206,10 @@ impl Scheduler {
         Ok(Self {
             command_tx,
             requests,
+            in_flight_count,
+            max_in_flight_requests,
+            max_stream_buffer,
+            cancel_on_drop,
             observers,
             next_id: Arc::new(AtomicU64::new(0)),
             next_session_id: Arc::new(AtomicU64::new(0)),
@@ -132,6 +217,22 @@ impl Scheduler {
             tasks: vec![task],
             task_tracker,
         })
+    }
+
+    /// Number of admitted requests currently in flight across all destinations.
+    pub fn in_flight_requests(&self) -> usize {
+        self.in_flight_count.load(Ordering::Acquire)
+    }
+
+    /// Request per-request cancellation for an admitted request. Returns true if the
+    /// request was still tracked and a cancellation command was queued.
+    pub fn cancel_request(&self, request_id: RequestId) -> bool {
+        if self.cancel_token.is_cancelled() || !self.requests.contains_key(&request_id) {
+            return false;
+        }
+        self.command_tx
+            .send(RunnerCommand::CancelRequest { request_id })
+            .is_ok()
     }
 
     // Must be polled to stop tasks when the caller signals cancellation.
@@ -160,24 +261,73 @@ impl Scheduler {
     }
 
     /// Admit immediately and stream UTF-8 text deltas until completion or one error.
-    /// Dropping the stream stops delivery; it does not cancel the admitted request.
+    /// Dropping the stream stops delivery; it cancels the admitted request only when
+    /// `RoutingConfig::cancel_on_drop` is enabled.
     pub fn execute_stream(
         &self,
         request: SessionRequest,
     ) -> Result<impl Stream<Item = Result<LLMResponse, EngineError>> + Send + 'static, EngineError>
     {
+        self.execute_stream_cancellable(request)
+            .map(|(_, stream)| stream)
+    }
+
+    /// Admit immediately and return both the assigned `RequestId` (for explicit
+    /// `cancel_request`) and the incremental response stream.
+    pub fn execute_stream_cancellable(
+        &self,
+        request: SessionRequest,
+    ) -> Result<
+        (
+            RequestId,
+            impl Stream<Item = Result<LLMResponse, EngineError>> + Send + 'static,
+        ),
+        EngineError,
+    > {
         if self.cancel_token.is_cancelled() {
             return Err(EngineError::ChannelClosed);
         }
+        let permit = match self.max_in_flight_requests {
+            Some(limit) => {
+                if self
+                    .in_flight_count
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                        (current < limit).then_some(current + 1)
+                    })
+                    .is_err()
+                {
+                    return Err(EngineError::Overloaded(format!(
+                        "in-flight request limit ({limit}) reached"
+                    )));
+                }
+                InFlightPermit(self.in_flight_count.clone())
+            }
+            None => {
+                self.in_flight_count.fetch_add(1, Ordering::AcqRel);
+                InFlightPermit(self.in_flight_count.clone())
+            }
+        };
         let request_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let request = request.with_request_id(request_id);
-        let (reply_tx, response_rx) = mpsc::unbounded_channel();
+        let (reply_tx, response_rx) = match self.max_stream_buffer {
+            Some(cap) => {
+                let (tx, rx) = mpsc::channel(cap.get());
+                (ReplySender::Bounded(tx), ReplyReceiver::Bounded(rx))
+            }
+            None => {
+                let (tx, rx) = mpsc::unbounded_channel();
+                (ReplySender::Unbounded(tx), ReplyReceiver::Unbounded(rx))
+            }
+        };
+        let terminal_status = Arc::new(OnceLock::new());
         let pending = PendingRequest {
             reply_tx,
+            terminal_status: terminal_status.clone(),
             request_id,
             started: Instant::now(),
             first_text: None,
             destination: None,
+            _in_flight: permit,
         };
         self.observers.request_received(request_id);
         self.requests.insert(request_id, pending);
@@ -198,18 +348,41 @@ impl Scheduler {
             return Err(EngineError::ChannelClosed);
         }
         let cancel = self.cancel_token.clone();
-        Ok(stream::try_unfold(
-            (response_rx, cancel),
-            |(mut rx, cancel)| async move {
-                let response = tokio::select! {
+        let guard = DropCancelGuard {
+            request_id,
+            command_tx: self.command_tx.clone(),
+            active: self.cancel_on_drop,
+        };
+        let stream = stream::try_unfold(
+            (response_rx, cancel, terminal_status, guard),
+            |(mut rx, cancel, terminal_status, mut guard)| async move {
+                let item = tokio::select! {
                     biased;
                     // Preserve already-routed terminal results when Runner disconnects.
-                    response = rx.recv() => response.ok_or(EngineError::ChannelClosed)??,
-                    _ = cancel.cancelled() => return Err(EngineError::ChannelClosed),
+                    response = rx.recv() => match response {
+                        Some(result) => result,
+                        None => match terminal_status.get() {
+                            Some(Ok(())) => Ok(None),
+                            Some(Err(err)) => Err(err.clone()),
+                            None => Err(EngineError::ChannelClosed),
+                        },
+                    },
+                    _ = cancel.cancelled() => Err(EngineError::ChannelClosed),
                 };
-                Ok(response.map(|response| (response, (rx, cancel))))
+                match item {
+                    Ok(Some(response)) => Ok(Some((response, (rx, cancel, terminal_status, guard)))),
+                    Ok(None) => {
+                        guard.disarm();
+                        Ok(None)
+                    }
+                    Err(err) => {
+                        guard.disarm();
+                        Err(err)
+                    }
+                }
             },
-        ))
+        );
+        Ok((request_id, stream))
     }
 
     /// Allocate an ID shared across clones and wait for Runner to create the session.
@@ -253,13 +426,30 @@ impl Scheduler {
         result: Result<(), EngineError>,
         observers: &impl SchedulerObserver,
     ) {
+        let PendingRequest {
+            reply_tx,
+            terminal_status,
+            request_id,
+            started,
+            first_text,
+            destination: _,
+            _in_flight,
+        } = request;
+        // Release the in-flight permit before observer callbacks so re-entrant
+        // observers or callers see the updated admission capacity.
+        drop(_in_flight);
         let stats = RequestStats {
-            elapsed: request.started.elapsed(),
-            time_to_first_text: request.first_text,
+            elapsed: started.elapsed(),
+            time_to_first_text: first_text,
             generated_tokens,
         };
-        observers.request_finished(request.request_id, &stats, &result);
-        let _ = request.reply_tx.send(result.map(|()| None));
+        observers.request_finished(request_id, &stats, &result);
+        if matches!(
+            reply_tx.try_send_item(result.clone().map(|()| None)),
+            Err(ReplySendError::Full)
+        ) {
+            let _ = terminal_status.set(result);
+        }
     }
 
     /// Remove ownership before callbacks; plugins may re-enter admission without
@@ -877,6 +1067,7 @@ mod tests {
                         assert!(sessions.remove(&id));
                         let _ = reply.send(Ok(()));
                     }
+                    RunnerCommand::CancelRequest { .. } => {}
                 }
             }
         })
@@ -1281,6 +1472,7 @@ mod tests {
                         close_count.fetch_add(1, Ordering::Relaxed);
                         let _ = reply.send(Err(EngineError::SessionLost(id)));
                     }
+                    RunnerCommand::CancelRequest { .. } => {}
                 }
             }
         });
@@ -1312,6 +1504,368 @@ mod tests {
         cancel.cancel();
         scheduler.wait_stopped().await;
         worker.await.unwrap();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn admission_cap_rejects_excess_and_releases_permits_on_completion(
+    ) -> Result<(), EngineError> {
+        let MockDestination {
+            endpoint,
+            mut commands,
+            replies,
+        } = mock_destination(1, 0);
+        let cancel = CancellationToken::new();
+        let log = Arc::new(ObserverLog::default());
+        let scheduler = Scheduler::with_routing(
+            cancel.child_token(),
+            LocalForwarder::connect([endpoint])?,
+            RoutingConfig {
+                max_in_flight_requests: Some(NonZeroUsize::new(2).unwrap()),
+                ..Default::default()
+            },
+            RandomPrefixPolicy,
+            vec![log.clone()],
+        )?;
+
+        let (id0, s0) =
+            scheduler.execute_stream_cancellable(SessionRequest::new(None, "r0".into()))?;
+        let (id1, s1) =
+            scheduler.execute_stream_cancellable(SessionRequest::new(None, "r1".into()))?;
+        assert_eq!(scheduler.in_flight_requests(), 2);
+        // Third concurrent request must fail immediately with Overloaded without reaching the worker.
+        let rejected = scheduler.execute_stream(SessionRequest::new(None, "r2".into()));
+        assert!(matches!(rejected, Err(EngineError::Overloaded(_))));
+        assert_eq!(scheduler.in_flight_requests(), 2);
+
+        // Worker receives exactly 2 commands and completes id0.
+        let Some(RunnerCommand::Execute(b0)) = commands.recv().await else {
+            panic!("b0")
+        };
+        let Some(RunnerCommand::Execute(b1)) = commands.recv().await else {
+            panic!("b1")
+        };
+        assert_eq!(b0[0].assigned_request_id(), id0);
+        assert_eq!(b1[0].assigned_request_id(), id1);
+        replies
+            .send(RunnerReply::Delta(LLMResponse {
+                request_id: id0,
+                output: "ok0".into(),
+            }))
+            .unwrap();
+        replies
+            .send(RunnerReply::Finished {
+                request_id: id0,
+                generated_tokens: 1,
+                result: Ok(()),
+            })
+            .unwrap();
+        futures::pin_mut!(s0, s1);
+        assert_eq!(s0.try_next().await?.unwrap().output, "ok0");
+        assert!(s0.try_next().await?.is_none());
+        assert_eq!(scheduler.in_flight_requests(), 1);
+
+        // Releasing id0 permits admitting a new request immediately.
+        let (id2, s2) =
+            scheduler.execute_stream_cancellable(SessionRequest::new(None, "r2-retry".into()))?;
+        assert_eq!(scheduler.in_flight_requests(), 2);
+        let Some(RunnerCommand::Execute(b2)) = commands.recv().await else {
+            panic!("b2")
+        };
+        assert_eq!(b2[0].assigned_request_id(), id2);
+        for id in [id1, id2] {
+            replies
+                .send(RunnerReply::Delta(LLMResponse {
+                    request_id: id,
+                    output: "done".into(),
+                }))
+                .unwrap();
+            replies
+                .send(RunnerReply::Finished {
+                    request_id: id,
+                    generated_tokens: 1,
+                    result: Ok(()),
+                })
+                .unwrap();
+        }
+        futures::pin_mut!(s2);
+        assert_eq!(s1.try_next().await?.unwrap().output, "done");
+        assert!(s1.try_next().await?.is_none());
+        assert_eq!(s2.try_next().await?.unwrap().output, "done");
+        assert!(s2.try_next().await?.is_none());
+        assert_eq!(scheduler.in_flight_requests(), 0);
+        assert!(scheduler.requests.is_empty());
+        // Only the 3 admitted requests were observed (rejected admission does not leak).
+        let received = log
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(e, Observation::Received { .. }))
+            .count();
+        let finished = log
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(e, Observation::Finished { .. }))
+            .count();
+        assert_eq!(received, 3);
+        assert_eq!(finished, 3);
+        cancel.cancel();
+        scheduler.wait_stopped().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bounded_stream_backpressure_cancels_slow_consumer_without_blocking_fast_peer(
+    ) -> Result<(), EngineError> {
+        let MockDestination {
+            endpoint,
+            mut commands,
+            replies,
+        } = mock_destination(1, 0);
+        let cancel = CancellationToken::new();
+        let scheduler = Scheduler::with_routing(
+            cancel.child_token(),
+            LocalForwarder::connect([endpoint])?,
+            RoutingConfig {
+                max_stream_buffer: Some(NonZeroUsize::new(2).unwrap()),
+                ..Default::default()
+            },
+            RandomPrefixPolicy,
+            vec![],
+        )?;
+
+        let (slow_id, slow_stream) =
+            scheduler.execute_stream_cancellable(SessionRequest::new(None, "slow".into()))?;
+        let (fast_id, fast_stream) =
+            scheduler.execute_stream_cancellable(SessionRequest::new(None, "fast".into()))?;
+        let _ = commands.recv().await.unwrap();
+        let _ = commands.recv().await.unwrap();
+
+        // Overflow the slow consumer's buffer (cap = 2, send 3 deltas) without reading it.
+        for tok in ["d1", "d2", "d3"] {
+            replies
+                .send(RunnerReply::Delta(LLMResponse {
+                    request_id: slow_id,
+                    output: tok.into(),
+                }))
+                .unwrap();
+        }
+        // Fast peer continues to receive deltas and finish cleanly without head-of-line blocking.
+        replies
+            .send(RunnerReply::Delta(LLMResponse {
+                request_id: fast_id,
+                output: "fast-ok".into(),
+            }))
+            .unwrap();
+        replies
+            .send(RunnerReply::Finished {
+                request_id: fast_id,
+                generated_tokens: 1,
+                result: Ok(()),
+            })
+            .unwrap();
+
+        futures::pin_mut!(fast_stream, slow_stream);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), fast_stream.try_next())
+                .await
+                .unwrap()?
+                .unwrap()
+                .output,
+            "fast-ok"
+        );
+        assert!(fast_stream.try_next().await?.is_none());
+
+        // Worker must receive a CancelRequest for the slow consumer.
+        let cmd = tokio::time::timeout(Duration::from_secs(5), commands.recv())
+            .await
+            .unwrap();
+        assert!(matches!(
+            cmd,
+            Some(RunnerCommand::CancelRequest { request_id }) if request_id == slow_id
+        ));
+
+        // Draining the slow consumer yields the 2 buffered deltas followed by Overloaded.
+        assert_eq!(slow_stream.try_next().await?.unwrap().output, "d1");
+        assert_eq!(slow_stream.try_next().await?.unwrap().output, "d2");
+        assert!(matches!(
+            slow_stream.try_next().await,
+            Err(EngineError::Overloaded(_))
+        ));
+        assert_eq!(scheduler.in_flight_requests(), 0);
+        assert!(scheduler.requests.is_empty());
+
+        cancel.cancel();
+        scheduler.wait_stopped().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn per_request_cancel_and_cancel_on_drop_forward_cancel_and_clean_up(
+    ) -> Result<(), EngineError> {
+        let MockDestination {
+            endpoint,
+            mut commands,
+            replies,
+        } = mock_destination(1, 0);
+        let cancel = CancellationToken::new();
+        let scheduler = Scheduler::with_routing(
+            cancel.child_token(),
+            LocalForwarder::connect([endpoint])?,
+            RoutingConfig {
+                cancel_on_drop: true,
+                ..Default::default()
+            },
+            RandomPrefixPolicy,
+            vec![],
+        )?;
+
+        // 1. Explicit per-request cancellation.
+        let (req_a, stream_a) =
+            scheduler.execute_stream_cancellable(SessionRequest::new(None, "a".into()))?;
+        let _ = commands.recv().await.unwrap();
+        assert!(scheduler.cancel_request(req_a));
+        let cmd = tokio::time::timeout(Duration::from_secs(5), commands.recv())
+            .await
+            .unwrap();
+        assert!(matches!(
+            cmd,
+            Some(RunnerCommand::CancelRequest { request_id }) if request_id == req_a
+        ));
+        replies
+            .send(RunnerReply::Finished {
+                request_id: req_a,
+                generated_tokens: 0,
+                result: Err(EngineError::Cancelled),
+            })
+            .unwrap();
+        futures::pin_mut!(stream_a);
+        assert!(matches!(
+            stream_a.try_next().await,
+            Err(EngineError::Cancelled)
+        ));
+        assert_eq!(scheduler.in_flight_requests(), 0);
+
+        // 2. Drop-triggered cancellation when cancel_on_drop is enabled.
+        let (req_b, stream_b) =
+            scheduler.execute_stream_cancellable(SessionRequest::new(None, "b".into()))?;
+        let _ = commands.recv().await.unwrap();
+        drop(stream_b);
+        let cmd = tokio::time::timeout(Duration::from_secs(5), commands.recv())
+            .await
+            .unwrap();
+        assert!(matches!(
+            cmd,
+            Some(RunnerCommand::CancelRequest { request_id }) if request_id == req_b
+        ));
+        replies
+            .send(RunnerReply::Finished {
+                request_id: req_b,
+                generated_tokens: 0,
+                result: Err(EngineError::Cancelled),
+            })
+            .unwrap();
+        // Send a barrier request to guarantee RoutingRuntime processed Finished for req_b.
+        let (req_c, stream_c) =
+            scheduler.execute_stream_cancellable(SessionRequest::new(None, "c".into()))?;
+        let _ = commands.recv().await.unwrap();
+        replies
+            .send(RunnerReply::Delta(LLMResponse {
+                request_id: req_c,
+                output: "ok".into(),
+            }))
+            .unwrap();
+        replies
+            .send(RunnerReply::Finished {
+                request_id: req_c,
+                generated_tokens: 1,
+                result: Ok(()),
+            })
+            .unwrap();
+        futures::pin_mut!(stream_c);
+        assert_eq!(stream_c.try_next().await?.unwrap().output, "ok");
+        assert!(stream_c.try_next().await?.is_none());
+        assert_eq!(scheduler.in_flight_requests(), 0);
+        assert!(scheduler.requests.is_empty());
+
+        cancel.cancel();
+        scheduler.wait_stopped().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn routing_candidates_report_live_destination_in_flight_load() -> Result<(), EngineError>
+    {
+        let MockDestination {
+            endpoint: d1,
+            commands: mut c1,
+            replies: r1,
+        } = mock_destination(1, 0);
+        let MockDestination {
+            endpoint: d2,
+            commands: mut c2,
+            replies: r2,
+        } = mock_destination(2, 0);
+        let cancel = CancellationToken::new();
+        let observations = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let scheduler = Scheduler::with_routing(
+            cancel.child_token(),
+            LocalForwarder::connect([d1, d2])?,
+            RoutingConfig::default(),
+            InspectPolicy {
+                observations: observations.clone(),
+                selections: AtomicU64::new(0),
+            },
+            vec![],
+        )?;
+
+        // Dispatch req0 to d1 and keep it in flight.
+        let (id0, s0) =
+            scheduler.execute_stream_cancellable(SessionRequest::new(None, "p0".into()))?;
+        let _ = c1.recv().await.unwrap();
+        // Dispatch req1: InspectPolicy should observe d1.in_flight_requests == 1, d2 == 0.
+        let (id1, s1) =
+            scheduler.execute_stream_cancellable(SessionRequest::new(None, "p1".into()))?;
+        let _ = c2.recv().await.unwrap();
+
+        let obs = observations.lock().unwrap().clone();
+        assert_eq!(obs.len(), 2);
+        let second_d1 = obs[1]
+            .iter()
+            .find(|c| c.destination == DestinationId(1))
+            .unwrap();
+        let second_d2 = obs[1]
+            .iter()
+            .find(|c| c.destination == DestinationId(2))
+            .unwrap();
+        assert_eq!(second_d1.in_flight_requests, 1);
+        assert_eq!(second_d2.in_flight_requests, 0);
+
+        for (r, id) in [(&r1, id0), (&r2, id1)] {
+            r.send(RunnerReply::Delta(LLMResponse {
+                request_id: id,
+                output: "x".into(),
+            }))
+            .unwrap();
+            r.send(RunnerReply::Finished {
+                request_id: id,
+                generated_tokens: 1,
+                result: Ok(()),
+            })
+            .unwrap();
+        }
+        futures::pin_mut!(s0, s1);
+        let _ = s0.try_next().await?;
+        let _ = s0.try_next().await?;
+        let _ = s1.try_next().await?;
+        let _ = s1.try_next().await?;
+        assert_eq!(scheduler.in_flight_requests(), 0);
+
+        cancel.cancel();
+        scheduler.wait_stopped().await;
         Ok(())
     }
 }

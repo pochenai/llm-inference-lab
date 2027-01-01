@@ -1,7 +1,7 @@
 use super::{
     forwarding::{ForwardEvent, Forwarding, RequestForwarder},
     routing::{DestinationCandidate, DestinationId, RoutingPolicy, RoutingState},
-    scheduler::{Requests, Scheduler},
+    scheduler::{ReplySendError, Requests, Scheduler},
     SchedulerObserver,
 };
 use crate::{error::EngineError, types::*};
@@ -35,6 +35,7 @@ pub(super) struct RoutingRuntime<F, P> {
     pub(super) observers: Arc<[Arc<dyn SchedulerObserver>]>,
     pub(super) cancel: CancellationToken,
     pub(super) lifetimes: HashMap<DestinationId, CancellationToken>,
+    pub(super) cancel_on_drop: bool,
 }
 
 impl<F: RequestForwarder, P: RoutingPolicy> RoutingRuntime<F, P> {
@@ -76,11 +77,14 @@ impl<F: RequestForwarder, P: RoutingPolicy> RoutingRuntime<F, P> {
                     Some(RunnerCommand::Execute(batch)) => {
                         for request in batch { self.execute(request); }
                     }
+                    Some(RunnerCommand::CancelRequest { request_id }) => {
+                        self.cancel_request(request_id);
+                    }
                     Some(command) => {
                         let (id, reply, opening) = match command {
                             RunnerCommand::OpenSession { id, reply } => (id, reply, true),
                             RunnerCommand::CloseSession { id, reply } => (id, reply, false),
-                            RunnerCommand::Execute(_) => unreachable!(),
+                            RunnerCommand::Execute(_) | RunnerCommand::CancelRequest { .. } => unreachable!(),
                         };
                         let selected = if opening {
                             self.route(None).map(|candidate| candidate.destination)
@@ -127,6 +131,12 @@ impl<F: RequestForwarder, P: RoutingPolicy> RoutingRuntime<F, P> {
         }
     }
 
+    fn destination_load(&self, destination: DestinationId) -> usize {
+        self.requests_by_destination
+            .get(&destination)
+            .map_or(0, HashSet::len)
+    }
+
     /// None opens an empty session; Some borrows an execution request without copying input.
     /// Existing sessions keep their next hop; otherwise select by prefix, or randomly on a miss.
     fn route(&self, request: Option<&SessionRequest>) -> Result<DestinationCandidate, EngineError> {
@@ -135,6 +145,7 @@ impl<F: RequestForwarder, P: RoutingPolicy> RoutingRuntime<F, P> {
             return Ok(DestinationCandidate {
                 destination,
                 matched_prefix_bytes: 0,
+                in_flight_requests: self.destination_load(destination),
             });
         }
         let Some(request) = request else {
@@ -144,6 +155,7 @@ impl<F: RequestForwarder, P: RoutingPolicy> RoutingRuntime<F, P> {
                 .map(|destination| DestinationCandidate {
                     destination,
                     matched_prefix_bytes: 0,
+                    in_flight_requests: self.destination_load(destination),
                 })
                 .collect();
             if candidates.is_empty() {
@@ -175,6 +187,7 @@ impl<F: RequestForwarder, P: RoutingPolicy> RoutingRuntime<F, P> {
             .map(|destination| DestinationCandidate {
                 destination,
                 matched_prefix_bytes: matches.get(&destination).copied().unwrap_or(0),
+                in_flight_requests: self.destination_load(destination),
             })
             .collect();
         let selected = self
@@ -228,6 +241,35 @@ impl<F: RequestForwarder, P: RoutingPolicy> RoutingRuntime<F, P> {
             .insert(id);
     }
 
+    fn cancel_request(&mut self, request_id: RequestId) {
+        let destination = match self.requests.get(&request_id) {
+            Some(entry) => entry.destination,
+            None => return,
+        };
+        match destination {
+            Some(dest) => {
+                if self
+                    .forwarding
+                    .forwarder
+                    .forward(dest, RunnerCommand::CancelRequest { request_id })
+                    .is_err()
+                {
+                    self.disconnect(dest);
+                }
+            }
+            None => {
+                if let Some((_, request)) = self.requests.remove(&request_id) {
+                    Scheduler::finish_request(
+                        request,
+                        Some(0),
+                        Err(EngineError::Cancelled),
+                        &self.observers,
+                    );
+                }
+            }
+        }
+    }
+
     fn receive(&mut self, destination: DestinationId, reply: RunnerReply) {
         match reply {
             RunnerReply::Delta(response) => {
@@ -245,8 +287,50 @@ impl<F: RequestForwarder, P: RoutingPolicy> RoutingRuntime<F, P> {
                         None
                     };
                     self.observers.text_delta(&response, first_text);
-                    let _ = request.reply_tx.send(Ok(Some(response)));
-                    self.requests.insert(id, request);
+                    match request.reply_tx.try_send_item(Ok(Some(response))) {
+                        Ok(()) => {
+                            self.requests.insert(id, request);
+                        }
+                        Err(ReplySendError::Closed) if !self.cancel_on_drop => {
+                            self.requests.insert(id, request);
+                        }
+                        Err(ReplySendError::Closed) => {
+                            self.remove_pending(destination, id);
+                            if self
+                                .forwarding
+                                .forwarder
+                                .forward(destination, RunnerCommand::CancelRequest { request_id: id })
+                                .is_err()
+                            {
+                                self.disconnect(destination);
+                            }
+                            Scheduler::finish_request(
+                                request,
+                                None,
+                                Err(EngineError::Cancelled),
+                                &self.observers,
+                            );
+                        }
+                        Err(ReplySendError::Full) => {
+                            self.remove_pending(destination, id);
+                            if self
+                                .forwarding
+                                .forwarder
+                                .forward(destination, RunnerCommand::CancelRequest { request_id: id })
+                                .is_err()
+                            {
+                                self.disconnect(destination);
+                            }
+                            Scheduler::finish_request(
+                                request,
+                                None,
+                                Err(EngineError::Overloaded(
+                                    "stream consumer backpressure exceeded".into(),
+                                )),
+                                &self.observers,
+                            );
+                        }
+                    }
                 }
             }
             RunnerReply::Finished {

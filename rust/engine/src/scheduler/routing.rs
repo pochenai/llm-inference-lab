@@ -72,6 +72,13 @@ pub struct RoutingConfig {
     pub max_prefix_bytes: NonZeroUsize,
     /// Accounted retained allocations, not allocator RSS; temporary splits may exceed it.
     pub max_index_bytes: NonZeroUsize,
+    /// Optional cap on total admitted in-flight requests; excess admissions fail with Overloaded.
+    pub max_in_flight_requests: Option<NonZeroUsize>,
+    /// Optional bounded per-request response channel capacity; full buffers fail with Overloaded
+    /// and forward `CancelRequest` without blocking healthy peers.
+    pub max_stream_buffer: Option<NonZeroUsize>,
+    /// When true, dropping a response stream cancels its in-flight request.
+    pub cancel_on_drop: bool,
 }
 
 impl Default for RoutingConfig {
@@ -80,6 +87,9 @@ impl Default for RoutingConfig {
             namespace: CacheNamespace::default(),
             max_prefix_bytes: NonZeroUsize::new(4096).unwrap(),
             max_index_bytes: NonZeroUsize::new(64 * 1024 * 1024).unwrap(),
+            max_in_flight_requests: None,
+            max_stream_buffer: None,
+            cancel_on_drop: false,
         }
     }
 }
@@ -89,6 +99,7 @@ impl Default for RoutingConfig {
 pub struct DestinationCandidate {
     pub destination: DestinationId,
     pub matched_prefix_bytes: usize,
+    pub in_flight_requests: usize,
 }
 
 pub trait RoutingPolicy: Send + Sync + 'static {
@@ -117,6 +128,89 @@ impl RandomPrefixPolicy {
 }
 
 impl RoutingPolicy for RandomPrefixPolicy {
+    #[inline]
+    fn select(&self, candidates: &[DestinationCandidate]) -> Option<DestinationCandidate> {
+        self.select_with(candidates, &mut rand::rng())
+    }
+}
+
+/// Simple load-only baseline: picks the destination with fewest in-flight requests,
+/// breaking ties randomly and ignoring prefix cache hints.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LeastLoadedPolicy;
+
+impl LeastLoadedPolicy {
+    #[inline]
+    fn select_with(
+        &self,
+        candidates: &[DestinationCandidate],
+        rng: &mut impl Rng,
+    ) -> Option<DestinationCandidate> {
+        let min_load = candidates.iter().map(|c| c.in_flight_requests).min()?;
+        candidates
+            .iter()
+            .filter(|c| c.in_flight_requests == min_load)
+            .choose(rng)
+            .copied()
+    }
+}
+
+impl RoutingPolicy for LeastLoadedPolicy {
+    #[inline]
+    fn select(&self, candidates: &[DestinationCandidate]) -> Option<DestinationCandidate> {
+        self.select_with(candidates, &mut rand::rng())
+    }
+}
+
+/// Cache + load-aware policy: prefers longest matched prefix among destinations whose
+/// in-flight load stays within `min_load + max_load_skew`, breaking ties by lowest load
+/// and then randomly. Under hotspot skew exceeding `max_load_skew`, spills to less-loaded
+/// destinations.
+#[derive(Clone, Copy, Debug)]
+pub struct CacheLoadAwarePolicy {
+    pub max_load_skew: usize,
+}
+
+impl Default for CacheLoadAwarePolicy {
+    fn default() -> Self {
+        Self { max_load_skew: 2 }
+    }
+}
+
+impl CacheLoadAwarePolicy {
+    pub const fn new(max_load_skew: usize) -> Self {
+        Self { max_load_skew }
+    }
+
+    #[inline]
+    fn select_with(
+        &self,
+        candidates: &[DestinationCandidate],
+        rng: &mut impl Rng,
+    ) -> Option<DestinationCandidate> {
+        let min_load = candidates.iter().map(|c| c.in_flight_requests).min()?;
+        let load_cap = min_load.saturating_add(self.max_load_skew);
+        let best_prefix = candidates
+            .iter()
+            .filter(|c| c.in_flight_requests <= load_cap)
+            .map(|c| c.matched_prefix_bytes)
+            .max()?;
+        let best_load = candidates
+            .iter()
+            .filter(|c| c.in_flight_requests <= load_cap && c.matched_prefix_bytes == best_prefix)
+            .map(|c| c.in_flight_requests)
+            .min()?;
+        candidates
+            .iter()
+            .filter(|c| {
+                c.in_flight_requests == best_load && c.matched_prefix_bytes == best_prefix
+            })
+            .choose(rng)
+            .copied()
+    }
+}
+
+impl RoutingPolicy for CacheLoadAwarePolicy {
     #[inline]
     fn select(&self, candidates: &[DestinationCandidate]) -> Option<DestinationCandidate> {
         self.select_with(candidates, &mut rand::rng())
@@ -371,14 +465,17 @@ mod tests {
             DestinationCandidate {
                 destination: DestinationId(1),
                 matched_prefix_bytes: 4,
+                in_flight_requests: 0,
             },
             DestinationCandidate {
                 destination: DestinationId(2),
                 matched_prefix_bytes: 4,
+                in_flight_requests: 0,
             },
             DestinationCandidate {
                 destination: DestinationId(3),
                 matched_prefix_bytes: 2,
+                in_flight_requests: 0,
             },
         ];
         let mut rng = StdRng::seed_from_u64(17);
@@ -558,5 +655,68 @@ mod tests {
         assert!(state.opened(1, DestinationId(1)).is_err());
         state.opened(1, DestinationId(3)).unwrap();
         assert_eq!(state.session_destination(1).unwrap(), DestinationId(3));
+    }
+
+    #[test]
+    fn least_loaded_and_cache_load_aware_policies_balance_prefix_affinity_and_skew() {
+        let mut rng = StdRng::seed_from_u64(42);
+        let candidates = [
+            DestinationCandidate {
+                destination: DestinationId(1),
+                matched_prefix_bytes: 512,
+                in_flight_requests: 3,
+            },
+            DestinationCandidate {
+                destination: DestinationId(2),
+                matched_prefix_bytes: 0,
+                in_flight_requests: 1,
+            },
+        ];
+        // LeastLoaded ignores prefix affinity and always picks destination 2.
+        assert_eq!(
+            LeastLoadedPolicy
+                .select_with(&candidates, &mut rng)
+                .unwrap()
+                .destination,
+            DestinationId(2)
+        );
+        // CacheLoadAware with max_load_skew = 2 allows skew of 3 - 1 = 2, so keeps prefix hit on 1.
+        assert_eq!(
+            CacheLoadAwarePolicy::new(2)
+                .select_with(&candidates, &mut rng)
+                .unwrap()
+                .destination,
+            DestinationId(1)
+        );
+        // CacheLoadAware with max_load_skew = 1 spills because 3 > 1 + 1, picking least-loaded 2.
+        assert_eq!(
+            CacheLoadAwarePolicy::new(1)
+                .select_with(&candidates, &mut rng)
+                .unwrap()
+                .destination,
+            DestinationId(2)
+        );
+        // Equal prefix hit picks lower load deterministically.
+        let tied_prefix = [
+            DestinationCandidate {
+                destination: DestinationId(1),
+                matched_prefix_bytes: 256,
+                in_flight_requests: 2,
+            },
+            DestinationCandidate {
+                destination: DestinationId(2),
+                matched_prefix_bytes: 256,
+                in_flight_requests: 1,
+            },
+        ];
+        assert_eq!(
+            CacheLoadAwarePolicy::new(4)
+                .select_with(&tied_prefix, &mut rng)
+                .unwrap()
+                .destination,
+            DestinationId(2)
+        );
+        assert!(LeastLoadedPolicy.select(&[]).is_none());
+        assert!(CacheLoadAwarePolicy::default().select(&[]).is_none());
     }
 }

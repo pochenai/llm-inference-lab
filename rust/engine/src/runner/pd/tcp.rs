@@ -828,6 +828,7 @@ impl RequestForwarder for TcpPdForwarder {
                 );
                 tx.send(wire).map_err(|_| EngineError::ChannelClosed)
             }
+            RunnerCommand::CancelRequest { .. } => Ok(()),
             RunnerCommand::OpenSession { reply, .. }
             | RunnerCommand::CloseSession { reply, .. } => {
                 let _ = reply.send(Err(EngineError::InvalidInput(

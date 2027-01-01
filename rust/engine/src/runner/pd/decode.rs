@@ -246,6 +246,7 @@ where
                     });
                 }
             }
+            RunnerCommand::CancelRequest { .. } => {}
             RunnerCommand::OpenSession { reply, .. }
             | RunnerCommand::CloseSession { reply, .. } => {
                 let _ = reply.send(Err(EngineError::InvalidInput(

@@ -56,6 +56,9 @@ pub type BatchIn<T = String> = Vec<SessionRequest<T>>;
 #[derive(Debug)]
 pub enum RunnerCommand {
     Execute(BatchIn),
+    CancelRequest {
+        request_id: RequestId,
+    },
     OpenSession {
         id: SessionId,
         reply: oneshot::Sender<Result<(), EngineError>>,

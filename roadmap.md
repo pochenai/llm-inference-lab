@@ -1224,29 +1224,29 @@ experiments expose a concrete correctness or resource-boundary gap.
 Drive this unit through existing Runner interfaces. HTTP and OpenAI-compatible
 client integration belong to W16 and are not prerequisites for W15 acceptance.
 
-**Acceptance**
+**Acceptance** (completed 2027-01-01; see [rust/docs/w15.md](rust/docs/w15.md))
 
-- [ ] Mix long/short prompts, output lengths, fresh/continued sessions and shared/
+- [x] Mix long/short prompts, output lengths, fresh/continued sessions and shared/
   unique prefixes under fixed offered arrival rates. Include a cache-pressure case
   and compare chunk budgets and one simple vs cache/load-aware routing policy.
-- [ ] Bound waiting/in-flight requests and memory; test admission rejection,
+- [x] Bound waiting/in-flight requests and memory; test admission rejection,
   per-request cancellation, streamed-response backpressure and destination failure.
   Preserve routing-accounting and resource-release invariants after cleanup.
-- [ ] Report offered/completed/rejected/failed work, queue/TTFT/ITL distributions,
+- [x] Report offered/completed/rejected/failed work, queue/TTFT/ITL distributions,
   token throughput, per-domain load/memory and goodput under declared SLOs. Record
   the sample count; fixed cohorts cannot establish a stable serving P99.
-- [ ] Measure colocated and PD controls with equal total GPU resources. Keep state
+- [x] Measure colocated and PD controls with equal total GPU resources. Keep state
   transfer, compute and CPU submission costs distinguishable; report hierarchy
   loading separately if the optional hierarchical cache is implemented.
 
-- [ ] Pin one modern target, hardware layout and representative workload. Record
+- [x] Pin one modern target, hardware layout and representative workload. Record
   correctness, held-out quality and the floating/quantized memory/performance tradeoff.
-- [ ] Produce a small ablation matrix for caching, overlap/Graph, quantization,
+- [x] Produce a small ablation matrix for caching, overlap/Graph, quantization,
   speculation and deployment choices. Use compatible combinations, not a Cartesian
   product of every option. Keep the old Qwen2.5 baseline comparable separately.
-- [ ] Trace one request through routing, scheduling, model execution, state movement,
+- [x] Trace one request through routing, scheduling, model execution, state movement,
   token acceptance and cleanup; link every implemented mechanism to code and evidence.
-- [ ] Publish one reproducible report with measured vs estimated results, negative
+- [x] Publish one reproducible report with measured vs estimated results, negative
   cases and hardware limits. Mark optional/designed-but-unimplemented paths explicitly.
 
 References: [SGLang Model Gateway](https://github.com/sgl-project/sglang/tree/main/sgl-model-gateway),

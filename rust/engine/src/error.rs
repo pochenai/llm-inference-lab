@@ -12,6 +12,10 @@ pub enum EngineError {
     /// Required session placement/history is missing or invalidated; a harness can restore
     /// it from full history. A prompt delta alone cannot recreate the session.
     SessionLost(SessionId),
+    /// Admission or stream backpressure boundary exceeded.
+    Overloaded(String),
+    /// Request was cancelled by the caller or backpressure cleanup.
+    Cancelled,
     InvalidInput(String),
     Internal(String),
     Model(ModelError),
@@ -26,6 +30,8 @@ impl fmt::Display for EngineError {
             Self::SessionLost(id) => {
                 write!(f, "session {id} is unavailable; restore from full history")
             }
+            Self::Overloaded(message) => write!(f, "engine overloaded: {message}"),
+            Self::Cancelled => write!(f, "request cancelled"),
             Self::InvalidInput(message) => write!(f, "invalid input: {message}"),
             Self::Internal(message) => write!(f, "engine internal error: {message}"),
             Self::Model(error) => error.fmt(f),

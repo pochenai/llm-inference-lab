@@ -270,6 +270,7 @@ struct RequestTokenGenerationState<'a> {
     sampling: SamplingConfig,
     remaining: usize,
     generated_tokens: usize,
+    cancelled: bool,
     model_error: Option<ModelError>,
     decode_error: Option<ModelError>,
     emitted: bool,
@@ -363,7 +364,9 @@ impl<P: KVPool> ActiveRequest<'_, P> {
     ) where
         P: 'static,
     {
-        if let Some(cache) = cache.filter(|_| self.generation.model_error.is_none()) {
+        if let Some(cache) =
+            cache.filter(|_| self.generation.model_error.is_none() && !self.generation.cancelled)
+        {
             if let Err(error) = cache.publish(&self.state.tokens, &mut self.state.kv) {
                 // A pre-transfer failure is advisory; invalidated ownership must fail the turn.
                 if !self.state.kv.has_owned_pool_state() {
@@ -373,20 +376,22 @@ impl<P: KVPool> ActiveRequest<'_, P> {
                 }
             }
         }
-        let generated = self.generation.model_error.is_none();
+        let generated = self.generation.model_error.is_none() && !self.generation.cancelled;
         drop(self.generation.decoder);
-        let result = match self.generation.model_error.or(self.generation.decode_error) {
-            Some(error) => Err(error.into()),
-            None => {
-                if !self.generation.emitted {
-                    nvtx_sys::mark_ascii(c"runner.delta.emit");
-                    let _ = replies.send(RunnerReply::Delta(LLMResponse {
-                        request_id: self.request_id,
-                        output: String::new(),
-                    }));
-                }
-                Ok(())
+        let result = if let Some(error) = self.generation.model_error.or(self.generation.decode_error)
+        {
+            Err(error.into())
+        } else if self.generation.cancelled {
+            Err(EngineError::Cancelled)
+        } else {
+            if !self.generation.emitted {
+                nvtx_sys::mark_ascii(c"runner.delta.emit");
+                let _ = replies.send(RunnerReply::Delta(LLMResponse {
+                    request_id: self.request_id,
+                    output: String::new(),
+                }));
             }
+            Ok(())
         };
         if generated {
             self.state.sampling = self.generation.sampling;
@@ -530,7 +535,8 @@ impl<M: CausalModel<P> + 'static, P: KVPool + 'static> ModelRunner<M, P> {
     fn enqueue(
         &self,
         command: RunnerCommand,
-        waiting: &mut VecDeque<SessionRequest<Encoding>>,
+        waiting: &mut VecDeque<(SessionRequest<Encoding>, std::time::Instant)>,
+        active: &mut [ActiveRequest<'_, P>],
         replies: &mpsc::UnboundedSender<RunnerReply>,
     ) {
         match command {
@@ -551,7 +557,7 @@ impl<M: CausalModel<P> + 'static, P: KVPool + 'static> ModelRunner<M, P> {
                             let mut next = SessionRequest::new(request.session_id, tokens)
                                 .with_request_id(request.assigned_request_id());
                             next.sampling = request.sampling;
-                            waiting.push_back(next);
+                            waiting.push_back((next, std::time::Instant::now()));
                         }
                         Err(error) => {
                             let _ = replies.send(RunnerReply::Finished {
@@ -561,6 +567,24 @@ impl<M: CausalModel<P> + 'static, P: KVPool + 'static> ModelRunner<M, P> {
                             });
                         }
                     }
+                }
+            }
+            RunnerCommand::CancelRequest { request_id } => {
+                if let Some(pos) = waiting
+                    .iter()
+                    .position(|(req, _)| req.assigned_request_id() == request_id)
+                {
+                    let _ = waiting.remove(pos);
+                    let _ = replies.send(RunnerReply::Finished {
+                        request_id,
+                        generated_tokens: 0,
+                        result: Err(EngineError::Cancelled),
+                    });
+                    return;
+                }
+                if let Some(req) = active.iter_mut().find(|req| req.request_id == request_id) {
+                    req.generation.cancelled = true;
+                    req.generation.remaining = 0;
                 }
             }
             RunnerCommand::OpenSession { id, reply } => {
@@ -685,6 +709,7 @@ impl<M: CausalModel<P> + 'static, P: KVPool + 'static> ModelRunner<M, P> {
                 sampling,
                 remaining,
                 generated_tokens: 0,
+                cancelled: false,
                 model_error: None,
                 decode_error: None,
                 emitted: false,
@@ -701,7 +726,8 @@ impl<M: CausalModel<P> + 'static, P: KVPool + 'static> ModelRunner<M, P> {
         replies: &mpsc::UnboundedSender<RunnerReply>,
     ) {
         let tokenizer = self.model.tokenizer();
-        let mut waiting = VecDeque::<SessionRequest<Encoding>>::new();
+        // Each entry retains its Runner ingress time for the queue-wait histogram.
+        let mut waiting = VecDeque::<(SessionRequest<Encoding>, std::time::Instant)>::new();
         let mut active: Vec<ActiveRequest<'_, P>> = Vec::new();
         let mut batch_policy = MixedChunkPolicy::new(self.max_batch_tokens);
         // Only overlap execution retains results across scheduling iterations.
@@ -723,17 +749,34 @@ impl<M: CausalModel<P> + 'static, P: KVPool + 'static> ModelRunner<M, P> {
             // A finite ingress snapshot prevents a continuous producer from starving GPU steps.
             for _ in 0..commands.len() {
                 match commands.try_recv() {
-                    Ok(command) => self.enqueue(command, &mut waiting, replies),
+                    Ok(command) => self.enqueue(command, &mut waiting, &mut active, replies),
                     Err(_) => break,
+                }
+            }
+            // Reclaim any active requests cancelled above that have no pending GPU work so
+            // their KV capacity is available to waiting requests in this same scheduling tick.
+            for index in (0..active.len()).rev() {
+                if active[index].generation.remaining == 0
+                    && (!self.overlap
+                        || !pending
+                            .iter()
+                            .any(|request| request.request_id == active[index].request_id))
+                {
+                    active
+                        .swap_remove(index)
+                        .finish(replies, self.prefix_cache.as_ref());
                 }
             }
             let mut reserved_tokens = active.iter().fold(0usize, |sum, request| {
                 sum.saturating_add(request.unreserved_kv_tokens_for_generation())
             });
             for _ in 0..waiting.len() {
-                let request = waiting.pop_front().unwrap();
+                let (request, queued_at) = waiting.pop_front().unwrap();
                 match self.try_admit(&request, reserved_tokens, tokenizer) {
                     Ok(turn) => {
+                        // Runner-side queue wait: ingress until KV admission into the active set.
+                        metrics::histogram!("engine_runner_queue_seconds")
+                            .record(queued_at.elapsed().as_secs_f64());
                         if turn.generation.remaining == 0 {
                             turn.finish(replies, self.prefix_cache.as_ref());
                         } else {
@@ -745,7 +788,7 @@ impl<M: CausalModel<P> + 'static, P: KVPool + 'static> ModelRunner<M, P> {
                     Err(EngineError::KVPool(KVPoolError::CapacityExhausted(_)))
                         if !active.is_empty() =>
                     {
-                        waiting.push_back(request)
+                        waiting.push_back((request, queued_at))
                     }
                     Err(error) => {
                         let _ = replies.send(RunnerReply::Finished {
@@ -758,7 +801,7 @@ impl<M: CausalModel<P> + 'static, P: KVPool + 'static> ModelRunner<M, P> {
             }
             if active.is_empty() {
                 match commands.recv().await {
-                    Some(command) => self.enqueue(command, &mut waiting, replies),
+                    Some(command) => self.enqueue(command, &mut waiting, &mut active, replies),
                     None => break,
                 }
                 continue;
@@ -839,10 +882,17 @@ impl<M: CausalModel<P> + 'static, P: KVPool + 'static> ModelRunner<M, P> {
             // overlap scenario
             let forward = match policy {
                 Ok(policy) => {
-                    self.model
+                    // Host-side forward submission; for models without asynchronous
+                    // submission this also includes GPU execution (see W15 report).
+                    let submit_started = std::time::Instant::now();
+                    let forward = self
+                        .model
                         .clone()
                         .enqueue_forward_and_return_completion(&mut inputs, policy)
-                        .await
+                        .await;
+                    metrics::histogram!("engine_runner_submit_seconds")
+                        .record(submit_started.elapsed().as_secs_f64());
+                    forward
                 }
                 Err(error) => SubmittedGpuWorkWithCompletion::from_completed_output(
                     (0..inputs.len())
@@ -2679,6 +2729,109 @@ mod tests {
         stateless?;
         assert_eq!(next?.output, reference?.output);
         assert_eq!(pool.metrics().layers.assigned_bytes, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn per_request_cancel_drains_active_and_waiting_without_leaking_kv(
+    ) -> Result<(), EngineError> {
+        use futures::{StreamExt, TryStreamExt};
+        let _gpu = crate::runner::GPU_TEST_LOCK.lock().await;
+        let cancel = CancellationToken::new();
+        let (request_tx, request_rx) = mpsc::unbounded_channel();
+        let (reply_tx, reply_rx) = mpsc::unbounded_channel();
+        // Tight pool: max_rows = 2 so a 3rd concurrent request queues in `waiting`.
+        let runner = RunnerBuilder::default()
+            .with_model_factory(|| async { Ok(SimpleMLPEngine::random(0).await?) })
+            .with_pool_factory(|policy| async move {
+                Ok(NaiveKVPool::new(
+                    NaiveKVPoolConfig {
+                        num_slots: 128,
+                        max_rows: 2,
+                        max_seq_len: 64,
+                        ..Default::default()
+                    },
+                    &policy,
+                )
+                .await?)
+            })
+            .build(request_rx, reply_tx)
+            .await?;
+        let pool = runner.pool.clone();
+        let initial = pool.metrics();
+        let scheduler =
+            crate::scheduler::Scheduler::new(cancel.child_token(), request_tx, reply_rx);
+        let task = tokio::spawn(runner.run(cancel.child_token()));
+
+        let mut long_req = SessionRequest::new(None, "1 2 3".into());
+        long_req.sampling = Some(SamplingConfig {
+            max_new_tokens: Some(40),
+            ..Default::default()
+        });
+        let mut peer_req = SessionRequest::new(None, "4 5".into());
+        peer_req.sampling = Some(SamplingConfig {
+            max_new_tokens: Some(6),
+            ..Default::default()
+        });
+        let mut queued_req = SessionRequest::new(None, "6 7".into());
+        queued_req.sampling = Some(SamplingConfig {
+            max_new_tokens: Some(10),
+            ..Default::default()
+        });
+
+        let (id_active, s_active) = scheduler.execute_stream_cancellable(long_req)?;
+        let (_id_peer, s_peer) = scheduler.execute_stream_cancellable(peer_req)?;
+        let (id_waiting, s_waiting) = scheduler.execute_stream_cancellable(queued_req)?;
+
+        futures::pin_mut!(s_active, s_peer, s_waiting);
+        // Wait for the active long request to produce its first token, proving it is active on GPU.
+        let first = s_active.try_next().await?.expect("first delta");
+        assert!(!first.output.is_empty());
+
+        // Cancel both the active request and the queued waiting request.
+        assert!(scheduler.cancel_request(id_waiting));
+        assert!(scheduler.cancel_request(id_active));
+
+        // Active stream must terminate with Cancelled (after draining at most 1 lookahead step).
+        let mut active_err = None;
+        let mut extra_deltas = 0usize;
+        while let Some(item) = s_active.next().await {
+            match item {
+                Ok(_) => extra_deltas += 1,
+                Err(err) => {
+                    active_err = Some(err);
+                    break;
+                }
+            }
+        }
+        assert!(matches!(active_err, Some(EngineError::Cancelled)));
+        assert!(extra_deltas < 38, "cancelled active request kept generating");
+
+        // Waiting request must terminate with Cancelled (or complete if admitted before cancel).
+        let mut waiting_err = None;
+        while let Some(item) = s_waiting.next().await {
+            if let Err(err) = item {
+                waiting_err = Some(err);
+                break;
+            }
+        }
+        assert!(matches!(waiting_err, Some(EngineError::Cancelled)));
+
+        // Healthy peer must finish completely unaffected.
+        let mut peer_tokens = 0usize;
+        while let Some(delta) = s_peer.try_next().await? {
+            if !delta.output.is_empty() {
+                peer_tokens += 1;
+            }
+        }
+        assert!(peer_tokens > 0);
+        assert_eq!(scheduler.in_flight_requests(), 0);
+        assert_eq!(pool.metrics(), initial);
+
+        cancel.cancel();
+        scheduler.wait_stopped().await;
+        task.await
+            .map_err(|error| EngineError::Internal(error.to_string()))?;
         Ok(())
     }
 }

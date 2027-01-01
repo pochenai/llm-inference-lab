@@ -959,6 +959,7 @@ async fn pd_rejects_persistent_sessions_and_handles_d_capacity_rejection_cleanly
                 RunnerCommand::CloseSession { reply, .. } => {
                     let _ = reply.send(Ok(()));
                 }
+                RunnerCommand::CancelRequest { .. } => {}
                 RunnerCommand::Execute(batch) => {
                     for req in batch {
                         let id = req.assigned_request_id();

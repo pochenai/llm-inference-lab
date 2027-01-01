@@ -10,7 +10,7 @@ pub use forwarding::{
 };
 pub use observer::{MetricsObserver, RequestStats, SchedulerObserver};
 pub use routing::{
-    CacheNamespace, Destination, DestinationCandidate, DestinationId, RandomPrefixPolicy,
-    RoutingConfig, RoutingPolicy, WorkerRole,
+    CacheLoadAwarePolicy, CacheNamespace, Destination, DestinationCandidate, DestinationId,
+    LeastLoadedPolicy, RandomPrefixPolicy, RoutingConfig, RoutingPolicy, WorkerRole,
 };
 pub use scheduler::Scheduler;
