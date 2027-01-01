@@ -47,14 +47,15 @@ GPUs. Multi-GPU and PD experiments require the corresponding GPU allocation.
 | 11 | Execution domains, model parallelism and replica routing | ✅ Done; TP/attention-TP/EP integrated with Runner + rank-local pools; physical 2-GPU NCCL (including 35B BF16), bandwidth, and TP=2 vs 2-replica controls validated |
 | 12 | Prefill/decode disaggregation and whole-state handoff | ✅ Done; direct shard copy plan, pre-registered `HostStagingPool`, GPUDirect-ready `TransferBackend` + Mooncake TCP, Runner P/D roles, TCP control plane, failure tests, and physical 2-GPU PD validated |
 | 13 | [Official Qwen3.5-35B-A3B-FP8 execution](rust/docs/w13.md) | ✅ Done; 33.26 GiB single-GPU / 18.50 GiB/GPU TP=2 EP=2, `1x128` dynamic act quant, MTP contract, CUDA Graph, PyTorch 2.8 FP8 (`cos=0.9990`) & W10 BF16 parity validated; decode GEMV follow-up 3.1× (`8.5 ms/tok` single-GPU Graph) |
-| 14 | [Speculative decoding (built-in MTP)](rust/docs/w14.md) | ✅ Done; built-in 1-layer Qwen3.5 MTP (`K=3` default aligned with SGLang), non-destructive GDN intermediate snapshots + O(1) KV rollback, corrected rejection sampling tests; 1.57×–1.72× on code (`4.56 ms/tok`), 1.57× on prose, honest low-accept regression (`0.85×` at `K=4`) & `B=4` `2.05×` measured on RTX 6000D |
-| 15 | Hierarchical KV/model-state caching | ⬜ Planned; bounded GPU/CPU residency, eviction and reload |
-| 16 | End-to-end load validation and integrated acceptance | ⬜ Planned; sustained arrivals, resource cleanup, routing/SLO evaluation, small ablations and one reproducible report |
+| 14 | [Speculative decoding (built-in MTP)](rust/docs/w14.md) | ✅ Done; built-in 1-layer Qwen3.5 MTP (`K=3` default aligned with SGLang), non-destructive GDN intermediate snapshots + O(1) KV rollback, corrected rejection sampling, packed multi-request `B>1` + grouped MoE + `PackedGraph`; `B=1` `1.57×–1.72×` on code (`4.56 ms/tok`), honest low-accept regression (`0.85×` at `K=4`), `B=4` `648.9 tok/s` (`K=3` Graph, exceeding SGLang `644.9 tok/s`) & `409.1 tok/s` (`K=0` Graph) on RTX 6000D |
+| 15 | End-to-end load validation and integrated acceptance | ⬜ Planned; sustained arrivals, resource cleanup, routing/SLO evaluation, small ablations and one reproducible report |
+| 16 | [Local HTTP/SSE API and Codex integration](roadmap.md#w16-local-httpsse-api-and-codex-integration) | ⬜ Planned; minimal Responses API compatibility, streaming tool calls, disconnect cleanup and localhost Codex provider validation |
 
 The remaining main track builds on the completed modern BF16 text engine with its official FP8 path
-(W13), parallel execution/PD, hierarchical state
-caching, speculation and loaded serving validation. Keep Qwen2.5-0.5B as a regression
-baseline; target the BF16 text path of Qwen3.5-35B-A3B, including its MoE and later MTP,
+(W13), parallel execution/PD, speculation, loaded serving validation (W15),
+and a local HTTP/SSE API exercised through Codex (W16).
+Keep Qwen2.5-0.5B as a regression baseline; target the BF16 text path of
+Qwen3.5-35B-A3B, including its MoE and later MTP,
 rather than adding many model families or the vision encoder.
 [Scope and acceptance boundaries](roadmap.md#scope-complete-mechanisms-one-representative-implementation)
 and [the proposed parallelism/PD architecture](design/parallelism_routing.md) separate
@@ -85,8 +86,13 @@ against this baseline; INT4/AWQ/GGUF support is optional. FP8 alone does not mak
   (`0.98×` at `K = 3`, `0.85×` at `K = 4` on obscure multilingual words), and
   matches/beats SGLang 0.5.9 NEXTN `K = 3` CUDA Graph at `B = 1` E2E (`code`:
   `359.1` vs `356.3 ms`; `prose`: `378.0` vs `450.6 ms`; `low_accept`: `568.9`
-  vs `581.1 ms`). Next milestone: **W15 — Hierarchical KV/model-state caching** (GPU/CPU residency,
-  write-back/reload, and bounded eviction). See [w14.md](rust/docs/w14.md),
+  vs `581.1 ms`), and with packed multi-request execution (`compute_packed` /
+  `compute_mtp_packed`), token-grouped MoE (`expert_mma_grouped`), GPU-checked
+  argmax, batched 2-kernel GDN commit, and `PackedGraph` CUDA Graphs reaches
+  **`648.9 tok/s`** at `B = 4, K = 3` (`394.5 ms`, exceeding SGLang `644.9 tok/s`)
+  and **`409.1 tok/s`** at `B = 4, K = 0` (`92.3%` of SGLang Graph `443.0 tok/s`).
+  Next milestone: **W15 — End-to-end load validation and integrated acceptance**
+  (sustained arrivals, bounded resources, routing/SLO evaluation and one reproducible report). See [w14.md](rust/docs/w14.md),
   [w13.md](rust/docs/w13.md), [w11.md](rust/docs/w11.md), [parallel validation record](rust/engine/README.md#qwen35-tensor-and-expert-parallel-correctness-baseline),
   and [Runner PD lifecycle](rust/engine/README.md#runner-pd-lifecycle).
 - Unified `CausalModel::next_tokens`; Runner owns greedy generation, EOS/budgets,
@@ -208,10 +214,13 @@ Radix caching/routing is W9; true quantization is planned in W13.
 
 ## Optional extensions
 
+- [Hierarchical KV/model-state caching](roadmap.md#hierarchical-kvmodel-state-caching):
+  bounded GPU/CPU residency, asynchronous write-back/reload and safe eviction;
+  revisit when measured prefix-recomputation costs justify a larger cache.
 - LoRA: one adapter/merge experiment if needed; dynamic multi-adapter serving is
   outside the main acceptance checklist.
 - Strata-style GPU/CPU/SSD weight or expert offload: a capacity-driven branch,
-  separate from W15 hierarchical KV/state caching.
+  separate from hierarchical KV/state caching.
 - Context parallelism, heterogeneous/chunk-overlapped PD, or one shared storage
   backend only when the selected workload requires them. Custom RDMA, additional
   model families, multimodal input and orchestration platforms are not required.

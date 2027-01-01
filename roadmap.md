@@ -97,9 +97,11 @@ they do not establish sustained-load serving throughput or generation quality.
 The remaining spine follows execution ownership first: Qwen3.5-35B-A3B BF16
 greedy text-only inference (W10), multi-GPU execution (W11), and homogeneous
 BF16 PD handoff (W12). Then add official FP8 (W13), MTP speculative decoding (W14),
-hierarchical state caching (W15), and integrated load validation (W16). This order
+integrated load validation (W15), and local HTTP/SSE serving with Codex integration
+(W16). Hierarchical state caching is an optional
+follow-up driven by measured cache pressure and prefix-recomputation costs. This order
 validates parallel execution and state handoff before adding precision or speculative
-state transitions. W6/W9 mixed-arrival follow-ups feed W16, not separate projects.
+state transitions. W6/W9 mixed-arrival follow-ups feed W15, not separate projects.
 
 W10–W12 require enough aggregate GPU memory for BF16 weights, state and workspace;
 use rented sufficient-memory hardware. FP8 is not a prerequisite for these units,
@@ -120,13 +122,14 @@ adapter, if needed, is an auxiliary artifact rather than another model-support t
 | Modern model and greedy generation | Required, W10 | Official Qwen3.5-35B-A3B BF16 checkpoint, text-only inference; its attention/recurrent state; greedy generation, EOS and reference checks |
 | Random sampling | Optional TODO; deferred | GPU temperature/top-k/top-p and seeded categorical sampling; not required for W10 completion or TP/EP and PD work |
 | True quantization | Required, W13 | Official Qwen3.5-35B-A3B-FP8; block-scaled weights, dynamic activation quantization, excluded high-precision modules and memory/quality/latency against BF16 |
-| Parallel execution and routing | Required, W11/W12/W16 | Follow [the architecture contract](design/parallelism_routing.md); prove TP and external replica routing, plus PP/EP execution where required by the chosen model/placement |
+| Parallel execution and routing | Required, W11/W12/W15 | Follow [the architecture contract](design/parallelism_routing.md); prove TP and external replica routing, plus PP/EP execution where required by the chosen model/placement |
 | PD disaggregation | Required, W12 | Same model/dtype/layout/partition shape; whole-state transfer with completion, ownership and failure cleanup |
-| Hierarchical KV/model-state caching | Required, W15 | GPU/CPU residency, asynchronous write-back/reload, bounded capacity and safe eviction; a storage backend remains optional |
+| Hierarchical KV/model-state caching | Optional | GPU/CPU residency, asynchronous write-back/reload, bounded capacity and safe eviction; a storage backend remains optional |
 | Speculative decoding | Required, W14 | One draft/verify algorithm, accepted-prefix commit and rejected-state rollback; measure total draft/verify/transfer costs |
 | LoRA serving | Optional | A single adapter can be merged into weights; runtime multi-adapter batches and adapter paging are a separate serving problem |
 | Strata-style out-of-core weights/experts | Optional | Weight placement and CPU/GPU/SSD execution are separate from KV residency; pursue only if the chosen model must exceed available aggregate memory |
-| Loaded serving correctness and performance | Required, W16 | Mixed arrivals, admission/backpressure, cancellation, cache/transfer pressure, TTFT/ITL and SLO goodput; reuse current benchmarks and metrics |
+| Loaded serving correctness and performance | Required, W15 | Mixed arrivals, admission/backpressure, cancellation, cache/transfer pressure, TTFT/ITL and SLO goodput; reuse current benchmarks and metrics |
+| Local HTTP/SSE API and Codex integration | Required, W16 | Minimal Responses API subset over localhost HTTP/SSE, model-specific tool-call adaptation and one real Codex tool loop; WebSocket and public hosting are outside acceptance |
 
 These classifications are project scope choices. Their mechanisms differ:
 [speculative sampling](https://arxiv.org/abs/2302.01318) verifies proposed tokens;
@@ -239,7 +242,7 @@ follow in W10; one speculative-decoding implementation is planned in W14.
 已有基础：Rust / 系统性能优化经验；熟悉推理主链路；已有 [llm-inference-calculator](https://github.com/pochenai/llm-inference-calculator)，理解 roofline、显存容量、KV 和并行布局等静态成本模型。因此不从 Transformer 入门课程重新开始。
 
 - 时间：**16 implementation/learning units, including the completed W1–W9; plan roughly 20–30 hours per unit, not a fixed completion date.** W7 BF16 is complete; W13 official FP8 execution remains planned. Units can span multiple weeks; hardware experiments are scheduled only when their prerequisites are ready.
-- Hardware: use the existing single-GPU environment for the toy engine and initial Qwen2.5-0.5B-Instruct validation. Rent a larger GPU only for a specific experiment; W11/W12/W16 use the smallest GPU allocation that can demonstrate the selected topology; the 35B target may need more memory than the existing two-card experiment provides. Record memory capacity and topology for comparisons.
+- Hardware: use the existing single-GPU environment for the toy engine and initial Qwen2.5-0.5B-Instruct validation. Rent a larger GPU only for a specific experiment; W11/W12/W15 use the smallest GPU allocation that can demonstrate the selected topology; the 35B target may need more memory than the existing two-card experiment provides. Record memory capacity and topology for comparisons.
 - 深度：每类抓住 2–4 个核心概念，完成一个代表性实验。能解释、能定位源码、能复现现象，即可进入下一类。
 - 产出：每周一个轻量实验产物和一页结论。博客、公开代码、issue / PR 都可由它们自然产生，**不要求每周发布，也不要求发现创新点**。
 - 选题：使用现有项目时记录问题，学完一轮后再讨论是否值得做开源项目。
@@ -310,8 +313,8 @@ GPUs. Multi-GPU and PD experiments require the corresponding GPU allocation.
 | W12 | PD disaggregation and whole-state handoff | Done; direct shard copy plan, pre-registered `HostStagingPool`, GPUDirect-ready `TransferBackend` + Mooncake TCP, Runner P/D roles, failure/disconnect tests, and physical 2-GPU 1P1D vs colocated controls validated |
 | W13 | Official Qwen3.5-35B-A3B-FP8 execution | Done; block-scaled `u8` FP8 storage (33.26 GiB single-GPU / 18.50 GiB/GPU TP=2 EP=2), dynamic `1x128` act quant, MTP contract, CUDA Graph, PyTorch 2.8 FP8 (`cos=0.9990`) & W10 BF16 parity validated; decode GEMV follow-up 3.1× (`8.5 ms/tok` single-GPU Graph, [w13.md §6](rust/docs/w13.md)) |
 | W14 | Speculative decoding | Done; built-in 1-layer Qwen3.5 MTP (`K=3` default aligned with SGLang NEXTN), non-destructive GDN intermediate snapshots + O(1) KV rollback, corrected rejection sampling tests; 1.57×–1.72× code / 1.57× prose / honest low-accept `0.85×` at `K=4` / `B=4` `2.05×` on RTX 6000D ([w14.md](rust/docs/w14.md)) |
-| W15 | Hierarchical KV/model-state caching | Planned; bounded GPU/CPU tiers, eviction/reload and recompute comparison |
-| W16 | End-to-end load validation and integrated acceptance | Planned; mixed arrivals, resource cleanup, routing/SLO evaluation, small ablations and one reproducible report |
+| W15 | End-to-end load validation and integrated acceptance | Planned; mixed arrivals, resource cleanup, routing/SLO evaluation, small ablations and one reproducible report |
+| W16 | Local HTTP/SSE API and Codex integration | Planned; minimal Responses API compatibility, streaming tool calls, disconnect cleanup and localhost Codex provider validation |
 
 Current checkpoint: the Qwen FP32/BF16 engine supports packed ragged batches,
 continuous batching, chunked prefill, submission-first overlap and optional decode
@@ -372,7 +375,8 @@ model loader
   -> W10: Qwen3.5-35B-A3B BF16 greedy text-only inference
   -> W11: model parallelism + replica routing -> W12: BF16 PD handoff
   -> W13: official FP8 -> W14: MTP speculative decoding
-  -> W15: hierarchical KV/state cache -> W16: load validation + integrated report
+  -> W15: load validation + integrated report
+  -> W16: local HTTP/SSE Responses API -> Codex provider/tool-loop validation
 ```
 
 ### Phase A: establish the smallest working engine (W1–W3)
@@ -723,7 +727,7 @@ do not prove prefill savings. W8 static comparison remains unchanged.
 - Cache identity uses token IDs plus execution namespace, not raw text alone. Match/publish only computed KV and keep cached ownership separate from active-request ownership.
 - Add radix prefix lookup, prefix reuse/publication, reference counts, eviction, and shared-state lifecycle; add fork/truncate/COW only where the chosen sharing path requires them.
 - Start with one Runner: repeated prefixes avoid repeated prefill. Then route by cached-prefix locality while accounting for load and ownership freshness.
-- Prefix lookup/routing must not enter per-layer GPU KV reads/writes. W16 retains the broader distributed routing/SLO plan.
+- Prefix lookup/routing must not enter per-layer GPU KV reads/writes. W15 retains the broader distributed routing/SLO plan.
 
 **References**
 
@@ -1115,7 +1119,7 @@ References: [DistServe](https://arxiv.org/abs/2401.09670) and the specification'
 SGLang source links. Choose one transport backend; NIXL/Mooncake/RDMA are not three
 additional projects. PD transfer and persistent caching are separate mechanisms.
 
-### Phase E: FP8, speculative decoding and hierarchical caching (W13–W15)
+### Phase E: FP8 and speculative decoding (W13–W14)
 
 #### W13: official Qwen3.5-35B-A3B-FP8 execution
 
@@ -1206,7 +1210,134 @@ References: [Fast Inference from Transformers via Speculative Decoding](https://
 [Speculative Sampling](https://arxiv.org/abs/2302.01318) and the selected SGLang
 implementation. A small draft is an auxiliary artifact for the same target model.
 
-#### W15: hierarchical KV/model-state caching
+### Phase F: end-to-end load validation and integrated acceptance (W15)
+
+#### W15: end-to-end load validation and integrated acceptance
+
+This closes W6/W9 evaluation gaps, tests the complete engine under sustained arrivals,
+and produces the final integrated report. It combines workload experiments and
+acceptance rather than adding a separate reporting milestone. Reuse existing Runner
+benchmarks, metrics and routing policies; do not build another benchmark framework,
+a monitoring stack or an orchestration product. Add mechanisms only when these
+experiments expose a concrete correctness or resource-boundary gap.
+
+Drive this unit through existing Runner interfaces. HTTP and OpenAI-compatible
+client integration belong to W16 and are not prerequisites for W15 acceptance.
+
+**Acceptance**
+
+- [ ] Mix long/short prompts, output lengths, fresh/continued sessions and shared/
+  unique prefixes under fixed offered arrival rates. Include a cache-pressure case
+  and compare chunk budgets and one simple vs cache/load-aware routing policy.
+- [ ] Bound waiting/in-flight requests and memory; test admission rejection,
+  per-request cancellation, streamed-response backpressure and destination failure.
+  Preserve routing-accounting and resource-release invariants after cleanup.
+- [ ] Report offered/completed/rejected/failed work, queue/TTFT/ITL distributions,
+  token throughput, per-domain load/memory and goodput under declared SLOs. Record
+  the sample count; fixed cohorts cannot establish a stable serving P99.
+- [ ] Measure colocated and PD controls with equal total GPU resources. Keep state
+  transfer, compute and CPU submission costs distinguishable; report hierarchy
+  loading separately if the optional hierarchical cache is implemented.
+
+- [ ] Pin one modern target, hardware layout and representative workload. Record
+  correctness, held-out quality and the floating/quantized memory/performance tradeoff.
+- [ ] Produce a small ablation matrix for caching, overlap/Graph, quantization,
+  speculation and deployment choices. Use compatible combinations, not a Cartesian
+  product of every option. Keep the old Qwen2.5 baseline comparable separately.
+- [ ] Trace one request through routing, scheduling, model execution, state movement,
+  token acceptance and cleanup; link every implemented mechanism to code and evidence.
+- [ ] Publish one reproducible report with measured vs estimated results, negative
+  cases and hardware limits. Mark optional/designed-but-unimplemented paths explicitly.
+
+References: [SGLang Model Gateway](https://github.com/sgl-project/sglang/tree/main/sgl-model-gateway),
+the parallelism specification and W6's existing arrival-trace tooling.
+
+This completes engine-level load acceptance. W16 then validates the local HTTP/SSE
+adapter with a real Codex client.
+
+### Phase G: local HTTP/SSE serving and Codex integration (W16)
+
+#### W16: local HTTP/SSE API and Codex integration
+
+Expose the existing Runner through a small API adapter bound to `127.0.0.1`.
+Target the Responses API subset used by one pinned local Codex CLI version, using
+`POST /v1/responses` with SSE output. Configure a custom Codex provider with the
+local base URL, the served model name, `wire_api = "responses"` and
+`supports_websockets = false`. This is a planned integration, not an implemented
+server or a claim that the model already handles Codex tools correctly.
+
+Reuse the current model, tokenizer, chat template, generation and cancellation
+paths. Keep transport parsing and event encoding outside model execution. SSE
+streams events in the HTTP response; Codex submits tool results in subsequent
+requests and remains responsible for executing tools.
+
+**Transport independence**
+
+Preserve the existing channel/Stream boundary between engine execution and output
+consumption. Runner and Scheduler produce transport-independent deltas, completion
+and errors; the API adapter maps them to protocol events, and the transport layer
+encodes SSE frames. A future WebSocket adapter should reuse that event mapping
+without changing model execution or scheduling. Connection management, reconnects
+and multi-turn input handling remain transport-specific responsibilities.
+
+The current output channel is unbounded, and dropping `execute_stream()` does not
+cancel the admitted request. Complete this boundary with bounded output buffering
+and an explicit per-request cancellation path. A slow or disconnected consumer
+must not cause unbounded queue growth or block unrelated requests. Dropping a
+transport must trigger cancellation while retaining resources until GPU work drains.
+
+**Acceptance**
+
+- [ ] Keep engine output types and execution paths independent of HTTP, SSE and
+  WebSocket framing. Exercise the shared API event mapping with an in-memory
+  consumer; require no model/scheduler changes to replace the SSE writer. A
+  WebSocket implementation is not required for this check.
+- [ ] Pin the Codex CLI version and document the actual request fields, tool types
+  and response events needed for the chosen workflow. Implement that explicit
+  subset; reject unsupported options rather than silently claiming compatibility.
+  A Chat Completions endpoint alone does not satisfy this integration.
+- [ ] Adapt instructions, message history, tool definitions and tool results to
+  the model's chat template. Parse generated tool calls into the required protocol
+  items, preserving call IDs and continuation semantics across requests. Start
+  with full-history requests; document any client-required response-state support.
+- [ ] Emit correctly framed SSE text/tool-call deltas, item completion and response
+  completion/failure events. Validate event ordering and parsing when network
+  reads split an event or combine several events. Do not report a failed or
+  cancelled generation as successful completion.
+- [ ] Bound request/header sizes, input/output token budgets, concurrent requests
+  and outbound buffering. Test malformed input, unsupported routes/methods, slow
+  consumers and disconnect cancellation; propagate cancellation into Runner and
+  verify that request/KV/workspace resources are released after in-flight work drains.
+- [ ] Configure the local Codex provider and run a small disposable-repository task
+  through a real read/edit/test tool loop. Record the client configuration without
+  secrets, commands, model revision and results; distinguish API compatibility
+  failures from model tool-use failures. No tool calls are fabricated by the adapter.
+- [ ] Compare direct Runner and HTTP/SSE execution for a matched text-only request,
+  reporting TTFT, total latency and cancellation cleanup. Extend W15 evidence with
+  this adapter check instead of creating another load-test framework.
+
+WebSocket transport, public-network hosting/authentication, browser UI, full
+OpenAI API coverage and hosted tools are outside this unit. Additional endpoints
+are needed only if the pinned client requires them. Keep hierarchical caching
+optional; HTTP transport does not require a new cache-residency mechanism.
+
+References: [Responses SSE streaming](https://developers.openai.com/api/docs/guides/streaming-responses),
+[tool calling](https://developers.openai.com/api/docs/guides/function-calling),
+and [Codex provider configuration](https://developers.openai.com/codex/config-advanced/).
+
+The main track is complete when W15 engine-level acceptance and W16 local client
+integration are validated. No extra model family, record-breaking benchmark or
+production platform is needed.
+
+## Future plans
+
+These are optional branches, not prerequisites for W15/W16 completion:
+
+### Hierarchical KV/model-state caching
+
+Revisit when measured prefix-recomputation costs justify a larger cache. Existing
+stream/event ordering and state-transfer foundations can be reused; this branch
+focuses on residency policy and cache integration.
 
 Implement the core lesson of
 [HiCache](https://lmsysorg.mintlify.app/docs/advanced_features/hicache_design):
@@ -1214,7 +1345,7 @@ keep reusable state beyond GPU capacity, then reload it safely before execution.
 Start with GPU and bounded pinned CPU memory. Local CPU residency does not create
 cross-instance reuse; shared storage needs an explicitly shared backend/namespace.
 
-**Acceptance**
+**Acceptance if pursued**
 
 - [ ] Extend existing prefix ownership/residency with CPU write-back and GPU reload;
   preserve target-model state semantics and avoid per-token/layer routing lookups.
@@ -1230,50 +1361,7 @@ cross-instance reuse; shared storage needs an explicitly shared backend/namespac
 NVMe or remote storage is one optional extension after the two-tier path. Weight
 or expert offload is separate and optional; this unit does not require a Strata clone.
 
-### Phase F: end-to-end load validation and integrated acceptance (W16)
-
-#### W16: end-to-end load validation and integrated acceptance
-
-This closes W6/W9 evaluation gaps, tests the complete engine under sustained arrivals,
-and produces the final integrated report. It combines workload experiments and
-acceptance rather than adding a separate reporting milestone. Reuse existing Runner
-benchmarks, metrics and routing policies; do not build another benchmark framework,
-a monitoring stack or an orchestration product. Add mechanisms only when these
-experiments expose a concrete correctness or resource-boundary gap.
-
-**Acceptance**
-
-- [ ] Mix long/short prompts, output lengths, fresh/continued sessions and shared/
-  unique prefixes under fixed offered arrival rates. Include a cache-pressure case
-  and compare chunk budgets and one simple vs cache/load-aware routing policy.
-- [ ] Bound waiting/in-flight requests and memory; test admission rejection,
-  per-request cancellation, streamed-response backpressure and destination failure.
-  Preserve routing-accounting and resource-release invariants after cleanup.
-- [ ] Report offered/completed/rejected/failed work, queue/TTFT/ITL distributions,
-  token throughput, per-domain load/memory and goodput under declared SLOs. Record
-  the sample count; fixed cohorts cannot establish a stable serving P99.
-- [ ] Measure colocated and PD controls with equal total GPU resources. Keep state
-  transfer, hierarchy loading, compute and CPU submission costs distinguishable.
-
-- [ ] Pin one modern target, hardware layout and representative workload. Record
-  correctness, held-out quality and the floating/quantized memory/performance tradeoff.
-- [ ] Produce a small ablation matrix for caching, overlap/Graph, quantization,
-  speculation and deployment choices. Use compatible combinations, not a Cartesian
-  product of every option. Keep the old Qwen2.5 baseline comparable separately.
-- [ ] Trace one request through routing, scheduling, model execution, state movement,
-  token acceptance and cleanup; link every implemented mechanism to code and evidence.
-- [ ] Publish one reproducible report with measured vs estimated results, negative
-  cases and hardware limits. Mark optional/designed-but-unimplemented paths explicitly.
-
-References: [SGLang Model Gateway](https://github.com/sgl-project/sglang/tree/main/sgl-model-gateway),
-the parallelism specification and W6's existing arrival-trace tooling.
-
-The main track is complete when these required paths are implemented and validated.
-No extra model family, record-breaking benchmark or production platform is needed.
-
-## Future plans
-
-These are optional branches, not prerequisites for W16 completion:
+### Other optional extensions
 
 - **LoRA:** first a single adapter, with merge equivalence and adapter/version-aware
   cache identity. If dynamic adapters become a real workload, add their residency
@@ -1281,7 +1369,7 @@ These are optional branches, not prerequisites for W16 completion:
   now. Reference: [LoRA](https://arxiv.org/abs/2106.09685).
 - **Out-of-core weights/experts:** a Strata-style GPU/CPU/SSD path only if selected
   hardware cannot hold the model even after the chosen quantization/parallel layout.
-  It needs weight placement and transfer/compute scheduling beyond W15's state cache;
+  It needs weight placement and transfer/compute scheduling beyond hierarchical state caching;
   use [Strata](https://github.com/Niko1221/Strata) as a focused source reference.
 - Long-context context parallelism, heterogeneous/chunk-overlapped PD and one shared
   storage backend when their measured workload requires them. Reuse existing transport
@@ -1300,7 +1388,7 @@ These are optional branches, not prerequisites for W16 completion:
 | FlashAttention、Flash-Decoding | W3 numerical/parallelism references; mature-kernel integration optional | 对 Attention kernel 感兴趣时，再读 [FlashAttention 实现](https://github.com/Dao-AILab/flash-attention)及硬件专项优化 |
 | ChunkAttention | 暂不要求；不等于 chunked prefill | 需要研究共享前缀的 attention 计算复用时再读原论文 |
 | KV-cache indirection, allocation granularity, prefix cache | W3 mapping/allocation; W9 radix sharing/reuse and routing | PagedAttention is a paged example; [vAttention](https://arxiv.org/abs/2405.04437) compares a virtual-memory approach |
-| 分布式 / 异构 KV | W12 PD handoff and W15 GPU/CPU residency are separate required paths | 在 CPU / NVMe / RDMA 的实际瓶颈出现后再扩展 |
+| 分布式 / 异构 KV | W12 PD handoff is required; hierarchical GPU/CPU residency is optional | 在 CPU / NVMe / RDMA 的实际瓶颈出现后再扩展 |
 | TP、PP、EP、DP、all-reduce | W11 核心，TP 与 DP 实测 | 实际受通信限制后再考虑 custom collective、拓扑调优 |
 | 序列并行、序列流水并行 | W11 了解划分对象与通信 | 长上下文成为主兴趣后深入具体 context parallel / pipeline 实现 |
 | 分离式架构 | W12 学一次交接与成本 | 需要研究资源配比、多机容错时再深入 |
@@ -1397,7 +1485,7 @@ These are optional branches, not prerequisites for W16 completion:
 |---|---|---|---|---|---|
 | 待填写 |  |  |  |  |  |
 
-先区分配置误用、文档不足、版本限制、bug 与真实能力缺口。W16 再整理反复出现、值得继续研究的问题；这轮学习不要求提前证明哪个方向值得做开源。
+先区分配置误用、文档不足、版本限制、bug 与真实能力缺口。W15 再整理反复出现、值得继续研究的问题；这轮学习不要求提前证明哪个方向值得做开源。
 
 ## 8. 最终完成清单
 
