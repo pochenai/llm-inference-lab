@@ -18,6 +18,9 @@
 mod batch_policy;
 
 use self::batch_policy::{BatchPolicy, MixedChunkPolicy};
+use super::model::speculative::{
+    SpeculativeModel, SpeculativeSessionHandle, SpeculativeStepRequest as SpecStepRequest,
+};
 use super::model::GpuWorkCompletionFuture;
 use super::prefix_cache::{PrefixCache, PrefixCacheConfig};
 use std::{collections::VecDeque, future::Future, num::NonZeroUsize, sync::Arc};
@@ -236,6 +239,21 @@ pub struct ModelRunner<M = SimpleMLPEngine, P: KVPool = NaiveKVPool> {
     max_batch_tokens: NonZeroUsize,
     overlap: bool,
     prefix_cache: Option<PrefixCache<P>>,
+    speculative: Option<Mutex<SpeculativeState<P>>>,
+    /// K draft positions reserved at admission in speculative mode (0 = off).
+    spec_headroom: usize,
+}
+
+/// Speculative serving mode (W16 MTP integration). Decode cohorts run one
+/// draft/verify/accept round per tick; prefill cohorts run the packed prefill
+/// step. Overlap feedback is inactive in this mode: every round reads tokens
+/// back to the host, so admission/cancellation/finish stay on the serial path.
+struct SpeculativeState<P: KVPool> {
+    model: Arc<dyn SpeculativeModel<P>>,
+    draft_steps: usize,
+    hidden: Option<cutile::tensor::Tensor<P::Element>>,
+    /// Hidden-buffer slots, one per concurrent decode/prefill participant.
+    slots: Vec<Option<RequestId>>,
 }
 
 /// CPU history length and confirmed KV progress saved for unchanged-state rollback.
@@ -248,6 +266,8 @@ struct SessionState<P: KVPool> {
     tokens: Arc<Vec<u32>>,
     kv: KVContext<P>,
     sampling: SamplingConfig,
+    /// Persistent speculative session for multi-turn continuation (spec mode).
+    spec_session: Option<SpeculativeSessionHandle>,
 }
 
 /// Owns one turn across forward boundaries; dropping it invalidates an unfinished
@@ -262,6 +282,9 @@ struct ActiveRequest<'a, P: KVPool> {
     original_progress: SessionProgressBeforeRequest,
     generation: RequestTokenGenerationState<'a>,
     gpu_token: Option<GpuTokenPredictionHandle>,
+    /// Speculative mode: per-request session and hidden-buffer slot.
+    spec_session: Option<SpeculativeSessionHandle>,
+    spec_slot: Option<usize>,
 }
 
 /// Per-turn sampling budget, decoder and errors, kept separate from session KV ownership.
@@ -297,6 +320,18 @@ impl RequestTokenGenerationState<'_> {
             }
         };
         Arc::make_mut(tokens).push(token);
+        self.record_accepted(token, request_id, replies, default_eos);
+    }
+
+    /// Record a token already appended to CPU history by the speculative API
+    /// (budget/decoder/EOS bookkeeping without pushing again).
+    fn record_accepted(
+        &mut self,
+        token: u32,
+        request_id: RequestId,
+        replies: &mpsc::UnboundedSender<RunnerReply>,
+        default_eos: impl FnOnce(u32) -> bool,
+    ) {
         self.remaining -= 1;
         self.generated_tokens += 1;
         match self.decoder.step(token) {
@@ -395,6 +430,7 @@ impl<P: KVPool> ActiveRequest<'_, P> {
         };
         if generated {
             self.state.sampling = self.generation.sampling;
+            self.state.spec_session = self.spec_session.take();
             *self.guard = Some(self.state);
         } else if self.state.kv.has_owned_pool_state()
             && !self.state.kv.is_pending()
@@ -490,7 +526,33 @@ impl<M: CausalModel<P> + 'static, P: KVPool + 'static> ModelRunner<M, P> {
             max_batch_tokens: DEFAULT_MAX_BATCH_TOKENS,
             overlap: true,
             prefix_cache: None,
+            speculative: None,
+            spec_headroom: 0,
         }
+    }
+
+    /// Enable stepwise MTP speculative decoding for serving. `draft_steps` is
+    /// the per-round K (verify width K+1); admission reserves K extra KV
+    /// positions. The model must implement `SpeculativeModel` for this pool.
+    pub fn enable_speculative(
+        &mut self,
+        draft_steps: usize,
+        model: Arc<dyn SpeculativeModel<P>>,
+    ) -> Result<(), EngineError> {
+        if draft_steps == 0 {
+            return Err(EngineError::InvalidInput(
+                "speculative draft_steps must be >= 1".into(),
+            ));
+        }
+        let slots = vec![None; self.max_batch_tokens.get()];
+        self.spec_headroom = draft_steps;
+        self.speculative = Some(Mutex::new(SpeculativeState {
+            model,
+            draft_steps,
+            hidden: None,
+            slots,
+        }));
+        Ok(())
     }
 
     /// Allocate an empty session. Opening and executing different sessions need only &self.
@@ -504,6 +566,7 @@ impl<M: CausalModel<P> + 'static, P: KVPool + 'static> ModelRunner<M, P> {
                     tokens: Arc::new(Vec::new()),
                     kv: KVContext::new(self.pool.clone())?,
                     sampling: SamplingConfig::default(),
+                    spec_session: None,
                 }))));
                 Ok(())
             }
@@ -647,8 +710,12 @@ impl<M: CausalModel<P> + 'static, P: KVPool + 'static> ModelRunner<M, P> {
         }
         self.model.validate_input(request.input.get_ids())?;
         let remaining = sampling.max_new_tokens.unwrap_or(1);
+        // Speculative verify writes up to K draft positions past the accepted
+        // prefix before truncation; reserve that headroom at admission.
+        let spec_headroom = self.spec_headroom;
         let end = full_len
             .checked_add(remaining.saturating_sub(1))
+            .and_then(|end| end.checked_add(spec_headroom))
             .filter(|&end| end <= max_seq_len)
             .ok_or_else(|| {
                 EngineError::InvalidInput("generation exceeds KV context capacity".into())
@@ -680,6 +747,7 @@ impl<M: CausalModel<P> + 'static, P: KVPool + 'static> ModelRunner<M, P> {
                 tokens: Arc::new(Vec::new()),
                 kv: KVContext::new(self.pool.clone())?,
                 sampling: SamplingConfig::default(),
+                spec_session: None,
             })))
             .try_lock_owned()
             .unwrap(),
@@ -696,6 +764,7 @@ impl<M: CausalModel<P> + 'static, P: KVPool + 'static> ModelRunner<M, P> {
         let tokens = Arc::make_mut(&mut state.tokens);
         tokens.reserve(request.input.len() + remaining);
         tokens.extend_from_slice(request.input.get_ids());
+        let spec_session = state.spec_session.take();
         Ok(ActiveRequest {
             request_id: request.assigned_request_id(),
             guard,
@@ -705,6 +774,8 @@ impl<M: CausalModel<P> + 'static, P: KVPool + 'static> ModelRunner<M, P> {
                 ready_len,
             },
             gpu_token: None,
+            spec_session,
+            spec_slot: None,
             generation: RequestTokenGenerationState {
                 sampling,
                 remaining,
@@ -741,6 +812,11 @@ impl<M: CausalModel<P> + 'static, P: KVPool + 'static> ModelRunner<M, P> {
                             .iter()
                             .any(|request| request.request_id == active[index].request_id))
                 {
+                    if let Some(slot) = active[index].spec_slot {
+                        if let Some(spec_mutex) = &self.speculative {
+                            spec_mutex.lock().await.slots[slot] = None;
+                        }
+                    }
                     active
                         .swap_remove(index)
                         .finish(replies, self.prefix_cache.as_ref());
@@ -762,6 +838,11 @@ impl<M: CausalModel<P> + 'static, P: KVPool + 'static> ModelRunner<M, P> {
                             .iter()
                             .any(|request| request.request_id == active[index].request_id))
                 {
+                    if let Some(slot) = active[index].spec_slot {
+                        if let Some(spec_mutex) = &self.speculative {
+                            spec_mutex.lock().await.slots[slot] = None;
+                        }
+                    }
                     active
                         .swap_remove(index)
                         .finish(replies, self.prefix_cache.as_ref());
@@ -804,6 +885,12 @@ impl<M: CausalModel<P> + 'static, P: KVPool + 'static> ModelRunner<M, P> {
                     Some(command) => self.enqueue(command, &mut waiting, &mut active, replies),
                     None => break,
                 }
+                continue;
+            }
+            if let Some(spec_mutex) = &self.speculative {
+                let mut spec = spec_mutex.lock().await;
+                self.speculative_tick(&mut spec, &mut active, replies).await;
+                tokio::task::yield_now().await;
                 continue;
             }
             let mut scheduled = batch_policy.plan(&mut active);
@@ -943,6 +1030,162 @@ impl<M: CausalModel<P> + 'static, P: KVPool + 'static> ModelRunner<M, P> {
             pending = current;
             // Even immediately-ready model futures must let ingress/routing tasks run.
             tokio::task::yield_now().await;
+        }
+    }
+
+    /// One speculative scheduling tick: a decode round for the decode-ready
+    /// cohort, then a packed prefill step for requests with uncached input.
+    /// New work is admitted between ticks; rounds are short, so cancellation
+    /// and admission latency stay bounded by one round.
+    async fn speculative_tick(
+        &self,
+        spec: &mut SpeculativeState<P>,
+        active: &mut Vec<ActiveRequest<'_, P>>,
+        replies: &mpsc::UnboundedSender<RunnerReply>,
+    ) {
+        let model = self.model.clone();
+        let max_rows = self.max_batch_tokens.get();
+        let draft_steps = spec.draft_steps;
+        let spec_model = spec.model.clone();
+        if spec.hidden.is_none() {
+            match spec_model.clone().alloc_hidden_buffer(max_rows).await {
+                Ok(buffer) => spec.hidden = Some(buffer),
+                Err(error) => {
+                    for request in active.iter_mut() {
+                        request.generation.model_error = Some(error.clone());
+                        request.generation.remaining = 0;
+                    }
+                    return;
+                }
+            }
+        }
+        let hidden = spec.hidden.as_ref().expect("allocated above");
+        let slots = &mut spec.slots;
+
+        // 1) Decode round for decode-ready requests (first token accepted).
+        let cohort: Vec<usize> = active
+            .iter()
+            .enumerate()
+            .filter(|(_, request)| {
+                request.spec_session.is_some()
+                    && request.spec_slot.is_some()
+                    && request.generation.generated_tokens > 0
+                    && request.generation.remaining > 0
+                    && !request.generation.cancelled
+                    && request.generation.model_error.is_none()
+            })
+            .map(|(index, _)| index)
+            .collect();
+        if !cohort.is_empty() {
+            let mut requests: Vec<SpecStepRequest<'_, P>> = Vec::with_capacity(cohort.len());
+            for (index, request) in active.iter_mut().enumerate() {
+                if !cohort.contains(&index) {
+                    continue;
+                }
+                requests.push(SpecStepRequest {
+                    kv: &mut request.state.kv,
+                    session: request.spec_session.as_mut().expect("filtered above"),
+                    history: Arc::make_mut(&mut request.state.tokens),
+                    budget: request.generation.remaining,
+                    hidden_slot: request.spec_slot.expect("filtered above"),
+                });
+            }
+            match spec_model.decode_round(requests, hidden, draft_steps).await {
+                Ok(outputs) => {
+                    for (&index, output) in cohort.iter().zip(outputs) {
+                        let request = &mut active[index];
+                        for token in output.emitted {
+                            request.generation.record_accepted(
+                                token,
+                                request.request_id,
+                                replies,
+                                |id| model.is_eos(id),
+                            );
+                        }
+                    }
+                }
+                Err(error) => {
+                    for &index in &cohort {
+                        active[index].generation.model_error = Some(error.clone());
+                        active[index].generation.remaining = 0;
+                    }
+                }
+            }
+        }
+
+        // 2) Packed prefill step for requests with uncached input; allocate a
+        // session and hidden slot per participant (deferring when slots run out).
+        let mut prefill: Vec<usize> = Vec::new();
+        for (index, request) in active.iter_mut().enumerate() {
+            if request.generation.cancelled
+                || request.generation.model_error.is_some()
+                || request.generation.remaining == 0
+                // Decode-ready requests (first token accepted) belong to the
+                // decode cohort, not prefill, even though their newest token
+                // is not in KV yet.
+                || request.generation.generated_tokens > 0
+                || request.state.tokens.len() <= request.state.kv.allocated_len()
+            {
+                continue;
+            }
+            if request.spec_slot.is_none() {
+                let Some(slot) = slots.iter().position(|entry| entry.is_none()) else {
+                    continue;
+                };
+                slots[slot] = Some(request.request_id);
+                request.spec_slot = Some(slot);
+            }
+            if request.spec_session.is_none() {
+                match spec_model
+                    .clone()
+                    .new_session(request.state.kv.max_seq_len(), draft_steps)
+                    .await
+                {
+                    Ok(session) => request.spec_session = Some(session),
+                    Err(error) => {
+                        request.generation.model_error = Some(error);
+                        request.generation.remaining = 0;
+                        continue;
+                    }
+                }
+            }
+            prefill.push(index);
+        }
+        if !prefill.is_empty() {
+            let mut requests: Vec<SpecStepRequest<'_, P>> = Vec::with_capacity(prefill.len());
+            for (index, request) in active.iter_mut().enumerate() {
+                if !prefill.contains(&index) {
+                    continue;
+                }
+                requests.push(SpecStepRequest {
+                    kv: &mut request.state.kv,
+                    session: request.spec_session.as_mut().expect("created above"),
+                    history: Arc::make_mut(&mut request.state.tokens),
+                    budget: request.generation.remaining,
+                    hidden_slot: request.spec_slot.expect("allocated above"),
+                });
+            }
+            match spec_model.prefill_step(requests, hidden, draft_steps).await {
+                Ok(outputs) => {
+                    for (&index, output) in prefill.iter().zip(outputs) {
+                        let request = &mut active[index];
+                        for token in output.emitted {
+                            request.generation.record_accepted(
+                                token,
+                                request.request_id,
+                                replies,
+                                |id| model.is_eos(id),
+                            );
+                        }
+                    }
+                }
+                Err(error) => {
+                    for &index in &prefill {
+                        active[index].generation.model_error = Some(error.clone());
+                        active[index].generation.remaining = 0;
+                    }
+                }
+            }
         }
     }
 

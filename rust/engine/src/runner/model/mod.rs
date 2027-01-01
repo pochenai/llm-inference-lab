@@ -5,9 +5,13 @@ mod qwen2;
 mod qwen3_5;
 mod readback;
 mod simple_mlp;
+pub mod speculative;
 mod submission;
 
 pub use api::{AttentionBackend, CausalModel, ModelInput};
+pub use speculative::{
+    SpeculativeModel, SpeculativeSessionHandle, SpeculativeStepOutput, SpeculativeStepRequest,
+};
 pub use error::ModelError;
 pub use output::{GpuTokenPredictionHandle, ModelTokens, NextToken};
 pub use qwen2::{CudaGraphMetrics, Qwen2Config, Qwen2Engine, WorkspaceMetrics};

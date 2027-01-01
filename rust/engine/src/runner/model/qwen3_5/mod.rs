@@ -15,6 +15,7 @@ mod pool;
 mod shard_transfer;
 mod snapshot;
 pub mod speculative;
+pub mod speculative_step;
 mod state;
 mod state_copy_kernels;
 mod state_copy_plan;

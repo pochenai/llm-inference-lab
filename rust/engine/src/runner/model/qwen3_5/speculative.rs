@@ -299,17 +299,21 @@ impl<T: DType + DeviceCopy + ElementType> GdnVerifySnapshots<T> {
     }
 }
 
-struct PendingMtpExtend<T: DType> {
-    start_pos: usize,
-    ids: Vec<u32>,
-    hidden: Tensor<T>,
+pub(super) struct PendingMtpExtend<T: DType> {
+    pub(super) start_pos: usize,
+    pub(super) ids: Vec<u32>,
+    pub(super) hidden: Arc<Tensor<T>>,
 }
 
 /// Reusable per-session speculative state (1-layer MTP KV + GDN verify snapshots).
 pub struct SpeculativeSession<T: DType = bf16> {
-    mtp: MtpState<T>,
-    gdn_snapshots: GdnVerifySnapshots<T>,
-    pending_mtp_extend: Option<PendingMtpExtend<T>>,
+    pub(super) mtp: MtpState<T>,
+    pub(super) gdn_snapshots: GdnVerifySnapshots<T>,
+    pub(super) pending_mtp_extend: Option<PendingMtpExtend<T>>,
+    /// First draft token for the next stepwise decode round (set by the
+    /// prefill step / previous round's fused draft_extend). The matching MTP
+    /// hidden row lives in the runner-owned hidden buffer at the request's slot.
+    pub(super) step_next_draft: Option<u32>,
 }
 
 impl<T: DType + DeviceCopy + ElementType> SpeculativeSession<T> {
@@ -326,7 +330,7 @@ impl<T: DType + DeviceCopy + ElementType> SpeculativeSession<T> {
     }
 }
 
-fn validate_checked_tokens(tokens: &[i32], vocab_size: usize) -> Result<Vec<u32>> {
+pub(super) fn validate_checked_tokens(tokens: &[i32], vocab_size: usize) -> Result<Vec<u32>> {
     let mut out = Vec::with_capacity(tokens.len());
     for &tok in tokens {
         out.push(validate_checked_token(tok, vocab_size)?);
@@ -354,6 +358,7 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                         mtp: MtpState::allocate(&text_cfg, max_seq_len, exec)?,
                         gdn_snapshots: GdnVerifySnapshots::allocate(&text_cfg, max_steps, exec)?,
                         pending_mtp_extend: None,
+                        step_next_draft: None,
                     })
                 }
             })())
@@ -536,7 +541,7 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
             session.pending_mtp_extend = Some(PendingMtpExtend {
                 start_pos: prompt_start,
                 ids: extend_ids_0,
-                hidden: prefill_hidden,
+                hidden: Arc::new(prefill_hidden),
             });
             let text = self.decode_tokens(&generated)?;
             return Ok(SpeculativeOutput {
@@ -639,7 +644,7 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                 session.pending_mtp_extend = Some(PendingMtpExtend {
                     start_pos: committed_len,
                     ids: vec![next_tok],
-                    hidden: last_hidden,
+                    hidden: Arc::new(last_hidden),
                 });
                 break;
             }
@@ -823,7 +828,7 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                 session.pending_mtp_extend = Some(PendingMtpExtend {
                     start_pos: committed_len,
                     ids: emitted,
-                    hidden: accepted_hidden,
+                    hidden: Arc::new(accepted_hidden),
                 });
                 break;
             }
@@ -1085,7 +1090,7 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
         // and pack initial draft_extend inputs for remaining active requests.
         let decode_started = Instant::now();
         let mut next_draft_1: Vec<u32> = Vec::new();
-        let mut cur_mtp_hidden: Option<Tensor<T>> = None;
+        let mut cur_mtp_hidden: Option<Arc<Tensor<T>>> = None;
 
         if !active.is_empty() {
             let t_ext = Instant::now();
@@ -1157,7 +1162,7 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                 requests[r].session.mtp.set_ready_len(prompt_ends[r])?;
             }
             next_draft_1 = validate_checked_tokens(rb_t.as_slice(), vocab_size)?;
-            cur_mtp_hidden = Some(out_h);
+            cur_mtp_hidden = Some(Arc::new(out_h));
             let ext_s = t_ext.elapsed().as_secs_f64();
             for &r in &active {
                 stats_vec[r].draft_extend_seconds += ext_s;
@@ -1166,7 +1171,7 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
             drop(prefill_hidden);
         }
 
-        // Phase 1: Packed Speculative Decode Loop.
+        // Phase 1: Packed Speculative Decode Loop (shared round body).
         while !active.is_empty() {
             if cancel.is_some_and(CancellationToken::is_cancelled) {
                 for &r in &active {
@@ -1174,393 +1179,26 @@ impl<T: WeightElement + ElementType> Qwen3_5Engine<T> {
                 }
                 break;
             }
-            let a_len = active.len();
-            let mut committed_lens = Vec::with_capacity(a_len);
-            let mut k_rounds = Vec::with_capacity(a_len);
-            let mut drafts: Vec<Vec<u32>> = Vec::with_capacity(a_len);
-            let mut max_k = 0usize;
-            for (slot, &r) in active.iter().enumerate() {
-                let remaining = requests[r].max_new_tokens - generated[r].len();
-                let k_r = config.num_draft_steps.min(remaining.saturating_sub(1));
-                committed_lens.push(requests[r].kv.ready_len());
-                k_rounds.push(k_r);
-                max_k = max_k.max(k_r);
-                if k_r > 0 {
-                    let mut d = Vec::with_capacity(k_r);
-                    d.push(next_draft_1[slot]);
-                    drafts.push(d);
-                } else {
-                    drafts.push(Vec::new());
-                }
+            let outcome = super::speculative_step::packed_speculative_round(
+                self,
+                super::speculative_step::PackedRoundInput {
+                    requests: &mut *requests,
+                    active: std::mem::take(&mut active),
+                    generated: &mut generated,
+                    finished_by_eos: &mut finished_by_eos,
+                    stats_vec: &mut stats_vec,
+                    next_draft_1: std::mem::take(&mut next_draft_1),
+                    cur_mtp_hidden: cur_mtp_hidden.take(),
+                    config,
+                },
+            )
+            .await?;
+            for (r, pending) in outcome.pending_extends {
+                requests[r].session.pending_mtp_extend = Some(pending);
             }
-
-            // Chained packed MTP draft decode for steps 1..max_k.
-            if max_k > 1 {
-                let t_draft = Instant::now();
-                let mut h_all = cur_mtp_hidden.take().unwrap();
-                let mut h_slots: Vec<usize> = (0..a_len).collect();
-                for step in 1..max_k {
-                    let need: Vec<usize> = (0..a_len).filter(|&s| k_rounds[s] > step).collect();
-                    let n_sub = need.len();
-                    let step_ids: Vec<u32> = need.iter().map(|&s| *drafts[s].last().unwrap()).collect();
-                    let step_ids_arc = Arc::new(step_ids);
-                    let row_req: Vec<i32> = (0..n_sub as i32).collect();
-                    let row_pos: Vec<i32> = need
-                        .iter()
-                        .map(|&s| (committed_lens[s] + step - 1) as i32)
-                        .collect();
-                    let last_idx: Vec<i32> = (0..n_sub as i32).collect();
-
-                    let step_src_rows: Option<Vec<i32>> = if need == h_slots {
-                        None
-                    } else {
-                        Some(
-                            need.iter()
-                                .map(|s| {
-                                    h_slots
-                                        .iter()
-                                        .position(|&hs| hs == *s)
-                                        .expect("monotonic active draft subset")
-                                        as i32
-                                })
-                                .collect(),
-                        )
-                    };
-
-                    let need_req_ids: Vec<usize> = need.iter().map(|&s| active[s]).collect();
-                    let (rb_t, next_h) = with_context(|exec| {
-                        value((|| -> Result<_> {
-                            let mut mtp_refs: Vec<&mut MtpState<T>> = requests
-                                .iter_mut()
-                                .enumerate()
-                                .filter(|(i, _)| need_req_ids.contains(i))
-                                .map(|(_, req)| &mut req.session.mtp)
-                                .collect();
-                            let tag = ((if step_src_rows.is_some() { 2u32 } else { 1u32 }) << 16)
-                                | (n_sub as u32);
-                            let out = unsafe {
-                                let mut scratch =
-                                    self.mtp_workspaces.acquire_tagged(n_sub, tag, exec)?;
-                                let ids =
-                                    self.uploads.upload(step_ids_arc.clone(), &[n_sub], exec)?;
-                                exec.retain(h_all.into_shared_alias())?;
-                                self.compute_mtp_packed(
-                                    &ids,
-                                    &h_all,
-                                    step_src_rows.as_deref(),
-                                    &mut mtp_refs,
-                                    &row_req,
-                                    &row_pos,
-                                    &last_idx,
-                                    &mut scratch,
-                                    exec,
-                                )?
-                            };
-                            let rt = unsafe { self.enqueue_token_readback(out.token, exec)? };
-                            Ok((rt, out.hidden))
-                        })())
-                    })
-                    .schedule(&self.policy)?
-                    .await??;
-                    drop(h_all);
-                    let d_next = validate_checked_tokens(rb_t.as_slice(), vocab_size)?;
-                    for (di, &s) in need.iter().enumerate() {
-                        drafts[s].push(d_next[di]);
-                        let r = active[s];
-                        requests[r]
-                            .session
-                            .mtp
-                            .set_ready_len(committed_lens[s] + step)?;
-                    }
-                    h_all = next_h;
-                    h_slots = need;
-                }
-                drop(h_all);
-                let draft_s = t_draft.elapsed().as_secs_f64();
-                for &r in &active {
-                    stats_vec[r].draft_decode_seconds += draft_s;
-                }
-            } else {
-                cur_mtp_hidden = None;
-            }
-
-            // Packed Batched Target Verify across ALL active requests in ONE 40-layer forward!
-            let mut verify_histories: Vec<Vec<u32>> = Vec::with_capacity(a_len);
-            let mut packed_verify_ids = Vec::new();
-            let mut verify_offsets = Vec::with_capacity(a_len + 1);
-            verify_offsets.push(0usize);
-            for (s, &r) in active.iter().enumerate() {
-                let cl = committed_lens[s];
-                let m = 1 + k_rounds[s];
-                let mut vh = Vec::with_capacity(cl + m);
-                vh.extend_from_slice(&requests[r].history[..cl + 1]);
-                vh.extend_from_slice(&drafts[s]);
-                packed_verify_ids.extend_from_slice(&vh[cl..]);
-                verify_histories.push(vh);
-                verify_offsets.push(verify_offsets[s] + m);
-            }
-            let total_m = packed_verify_ids.len();
-            let packed_verify_ids = Arc::new(packed_verify_ids);
-
-            let t_verify = Instant::now();
-            let uniform_verify = k_rounds.iter().all(|&k| k == k_rounds[0]);
-            let verify_graph = if uniform_verify && a_len > 1 {
-                self.prepare_packed_graph(
-                    requests[active[0]].kv,
-                    a_len,
-                    total_m,
-                    HeadMode::AllLogitsAllHidden,
-                    true,
-                )?
-            } else {
-                None
-            };
-            let (rb_t, verify_hidden) = with_context(|exec| {
-                value((|| -> Result<_> {
-                    let mut active_reqs: Vec<&mut SpeculativeRequest<'_, T>> = requests
-                        .iter_mut()
-                        .enumerate()
-                        .filter(|(i, _)| active.contains(i))
-                        .map(|(_, req)| req)
-                        .collect();
-                    {
-                        let mut appends: Vec<_> = active_reqs
-                            .iter_mut()
-                            .enumerate()
-                            .map(|(s, req)| (&mut *req.kv, 1 + k_rounds[s]))
-                            .collect();
-                        KVContext::prepare_append_batch(&mut appends, exec)?;
-                    }
-                    let mut views = Vec::with_capacity(a_len);
-                    let mut snaps = Vec::with_capacity(a_len);
-                    for (s, req) in active_reqs.iter_mut().enumerate() {
-                        views.push(req.kv.execution_view(verify_histories[s].as_slice(), exec)?);
-                        snaps.push(&mut req.session.gdn_snapshots);
-                    }
-                    if let Some(graph) = verify_graph.as_ref() {
-                        let (tokens, hidden) = unsafe {
-                            self.replay_packed_graph(
-                                graph,
-                                packed_verify_ids.as_slice(),
-                                &mut views,
-                                Some(&mut snaps),
-                                exec,
-                            )?
-                        };
-                        let rt = unsafe { self.enqueue_token_readback(tokens, exec)? };
-                        Ok((rt, hidden.unwrap()))
-                    } else {
-                        let (_logits, tokens, hidden) = unsafe {
-                            let ids = self
-                                .uploads
-                                .upload(packed_verify_ids.clone(), &[total_m], exec)?;
-                            self.compute_packed(
-                                &ids,
-                                &mut views,
-                                Some(&mut snaps),
-                                HeadMode::AllLogitsAllHidden,
-                                exec,
-                            )?
-                        };
-                        let rt = unsafe { self.enqueue_token_readback(tokens, exec)? };
-                        Ok((rt, Arc::new(hidden.unwrap())))
-                    }
-                })())
-            })
-            .schedule(&self.policy)?
-            .await??;
-            for &r in &active {
-                requests[r].kv.commit_append()?;
-            }
-            let all_verify_tokens = validate_checked_tokens(rb_t.as_slice(), vocab_size)?;
-            let verify_s = t_verify.elapsed().as_secs_f64();
-
-            // Per-request greedy prefix matching.
-            let mut emitted_list: Vec<Vec<u32>> = Vec::with_capacity(a_len);
-            let mut snap_indices: Vec<usize> = Vec::with_capacity(a_len);
-            let mut new_main_lens: Vec<usize> = Vec::with_capacity(a_len);
-            let mut continuing_slots: Vec<usize> = Vec::new();
-            let mut next_active: Vec<usize> = Vec::new();
-
-            for (s, &r) in active.iter().enumerate() {
-                let k_r = k_rounds[s];
-                let v_slice = &all_verify_tokens[verify_offsets[s]..verify_offsets[s + 1]];
-                let mut accepted_drafts = 0usize;
-                let mut emitted = Vec::with_capacity(1 + k_r);
-                let mut stopped_early = false;
-                for i in 0..k_r {
-                    if drafts[s][i] == v_slice[i] {
-                        accepted_drafts += 1;
-                        emitted.push(drafts[s][i]);
-                        if self.is_eos(drafts[s][i]) {
-                            finished_by_eos[r] = true;
-                            stopped_early = true;
-                            break;
-                        }
-                        if generated[r].len() + emitted.len() == requests[r].max_new_tokens {
-                            stopped_early = true;
-                            break;
-                        }
-                    } else {
-                        emitted.push(v_slice[i]);
-                        if self.is_eos(v_slice[i]) {
-                            finished_by_eos[r] = true;
-                        }
-                        stopped_early = true;
-                        break;
-                    }
-                }
-                if !stopped_early {
-                    let bonus = v_slice[k_r];
-                    emitted.push(bonus);
-                    if self.is_eos(bonus) {
-                        finished_by_eos[r] = true;
-                    }
-                }
-
-                let snap_idx = emitted.len() - 1;
-                let new_len = committed_lens[s] + emitted.len();
-                snap_indices.push(snap_idx);
-                new_main_lens.push(new_len);
-
-                stats_vec[r].verify_seconds += verify_s;
-                if k_r > 0 {
-                    stats_vec[r].verify_rounds += 1;
-                    stats_vec[r].proposed_draft_tokens += k_r;
-                    stats_vec[r].accepted_draft_tokens += accepted_drafts;
-                    if accepted_drafts == k_r {
-                        stats_vec[r].accept_all_rounds += 1;
-                    } else if accepted_drafts == 0 {
-                        stats_vec[r].accept_none_rounds += 1;
-                    } else {
-                        stats_vec[r].partial_accept_rounds += 1;
-                    }
-                } else {
-                    stats_vec[r].final_single_token_steps += 1;
-                }
-                generated[r].extend_from_slice(&emitted);
-                requests[r].history.extend_from_slice(&emitted);
-                stats_vec[r].total_generated_tokens = generated[r].len();
-
-                if !finished_by_eos[r] && generated[r].len() < requests[r].max_new_tokens {
-                    continuing_slots.push(s);
-                    next_active.push(r);
-                }
-                emitted_list.push(emitted);
-            }
-
-            // Fused single GPU submission:
-            // 1. Batched GPU kernel commit of accepted GDN snapshots (2 launches vs 2*B*30 D2D).
-            // 2. Truncate main KV & MTP KV on host.
-            // 3. Packed MTP draft_extend gathering accepted rows directly from `verify_hidden`
-            //    (zero intermediate allocation, zero intermediate CPU/GPU sync).
-            let t_post = Instant::now();
-            for (s, &r) in active.iter().enumerate() {
-                requests[r].kv.truncate(new_main_lens[s])?;
-                requests[r].session.mtp.truncate(committed_lens[s])?;
-            }
-            let mut ext_ids = Vec::new();
-            let mut row_req = Vec::new();
-            let mut row_pos = Vec::new();
-            let mut cont_src_rows = Vec::new();
-            let mut last_idx = Vec::with_capacity(next_active.len());
-            for (slot, &s) in continuing_slots.iter().enumerate() {
-                let cl = committed_lens[s];
-                let em = &emitted_list[s];
-                let src_base = verify_offsets[s];
-                ext_ids.extend_from_slice(em);
-                for off in 0..em.len() {
-                    row_req.push(slot as i32);
-                    row_pos.push((cl + off) as i32);
-                    cont_src_rows.push((src_base + off) as i32);
-                }
-                last_idx.push((ext_ids.len() - 1) as i32);
-            }
-            let cont_total_rows = ext_ids.len();
-            let ext_ids_arc = Arc::new(ext_ids);
-
-            let post_out = with_context(|exec| {
-                value((|| -> Result<_> {
-                    unsafe {
-                        {
-                            let mut active_reqs: Vec<&mut SpeculativeRequest<'_, T>> = requests
-                                .iter_mut()
-                                .enumerate()
-                                .filter(|(i, _)| active.contains(i))
-                                .map(|(_, req)| req)
-                                .collect();
-                            let mut ctxs: Vec<&mut Qwen3_5Context<T>> =
-                                Vec::with_capacity(active_reqs.len());
-                            let mut snaps: Vec<&GdnVerifySnapshots<T>> =
-                                Vec::with_capacity(active_reqs.len());
-                            for req in active_reqs.iter_mut() {
-                                let ctx = req.kv.state_mut().context.as_mut().ok_or_else(|| {
-                                    anyhow::anyhow!("missing hybrid context after packed verify")
-                                })?;
-                                ctxs.push(ctx);
-                                snaps.push(&req.session.gdn_snapshots);
-                            }
-                            self.commit_gdn_snapshots_packed(
-                                &mut ctxs,
-                                &snaps,
-                                &snap_indices,
-                                exec,
-                            )?;
-                        }
-                        if next_active.is_empty() {
-                            return Ok(None);
-                        }
-                        let mut mtp_refs: Vec<&mut MtpState<T>> = requests
-                            .iter_mut()
-                            .enumerate()
-                            .filter(|(i, _)| next_active.contains(i))
-                            .map(|(_, req)| &mut req.session.mtp)
-                            .collect();
-                        let tag = (2u32 << 16) | (mtp_refs.len() as u32);
-                        let mut scratch =
-                            self.mtp_workspaces
-                                .acquire_tagged(cont_total_rows, tag, exec)?;
-                        let ids = self
-                            .uploads
-                            .upload(ext_ids_arc.clone(), &[cont_total_rows], exec)?;
-                        exec.retain(verify_hidden.clone())?;
-                        let out = self.compute_mtp_packed(
-                            &ids,
-                            &*verify_hidden,
-                            Some(&cont_src_rows),
-                            &mut mtp_refs,
-                            &row_req,
-                            &row_pos,
-                            &last_idx,
-                            &mut scratch,
-                            exec,
-                        )?;
-                        let rt = self.enqueue_token_readback(out.token, exec)?;
-                        Ok(Some((rt, out.hidden)))
-                    }
-                })())
-            })
-            .schedule(&self.policy)?
-            .await??;
-            drop(verify_hidden);
-
-            let post_s = t_post.elapsed().as_secs_f64();
-            if let Some((rb_t, out_h)) = post_out {
-                for &s in &continuing_slots {
-                    let r = active[s];
-                    requests[r].session.mtp.set_ready_len(new_main_lens[s])?;
-                }
-                next_draft_1 = validate_checked_tokens(rb_t.as_slice(), vocab_size)?;
-                cur_mtp_hidden = Some(out_h);
-                for &r in &next_active {
-                    stats_vec[r].draft_extend_seconds += post_s;
-                }
-            } else {
-                for &r in &active {
-                    stats_vec[r].rollback_seconds += post_s;
-                }
-            }
-            active = next_active;
+            active = outcome.next_active;
+            next_draft_1 = outcome.next_draft_1;
+            cur_mtp_hidden = outcome.next_hidden;
         }
 
         let decode_wall_s = decode_started.elapsed().as_secs_f64();
